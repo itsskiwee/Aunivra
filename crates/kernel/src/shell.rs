@@ -31,6 +31,17 @@ impl Shell {
         self.prompt();
     }
 
+    pub fn show_help(&self) {
+        graphics::print(format_args!("\n"));
+        print_help(None);
+        self.prompt();
+    }
+
+    pub fn clear_from_ui(&self) {
+        graphics::clear_console();
+        self.prompt();
+    }
+
     pub fn handle(&mut self, event: input::Event, kernel_root: u64) {
         let input::Event::Key(event) = event else {
             return;
@@ -53,12 +64,11 @@ impl Shell {
                 if let Some(byte) = event
                     .character
                     .filter(|byte| byte.is_ascii_graphic() || *byte == b' ')
+                    && self.length + 1 < self.line.len()
                 {
-                    if self.length + 1 < self.line.len() {
-                        self.line[self.length] = byte;
-                        self.length += 1;
-                        graphics::print(format_args!("{}", byte as char));
-                    }
+                    self.line[self.length] = byte;
+                    self.length += 1;
+                    graphics::print(format_args!("{}", byte as char));
                 }
             }
         }
@@ -318,13 +328,16 @@ impl Shell {
 
     #[cfg(target_arch = "x86_64")]
     fn run_program(&self, argument: Option<&[u8]>, kernel_root: u64) {
-        let default_path = b"/AUNIVRA/INIT.ELF";
-        let path = self.command_path(Some(argument.unwrap_or(&default_path[..])));
-        let Some(path) = path else {
-            graphics::print(format_args!("run: invalid path\n"));
-            return;
+        let image = if let Some(argument) = argument {
+            let Some(path) = self.command_path(Some(argument)) else {
+                graphics::print(format_args!("run: invalid path\n"));
+                return;
+            };
+            boot_files::load_program(&path[..path_length(&path)])
+        } else {
+            boot_files::cached_init().ok_or(boot_files::Error::NotFound)
         };
-        match boot_files::load_program(&path[..path_length(&path)]) {
+        match image {
             Ok(image) if crate::user_process::prepare_init(image, kernel_root) => {
                 if crate::user_process::enter_init(kernel_root) {
                     if crate::user_process::take_interrupted() {

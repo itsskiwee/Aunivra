@@ -10,6 +10,10 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
+if ($Firmware -eq 'uefi' -and -not $OvmfCode) {
+    $candidate = 'C:\msys64\ucrt64\share\qemu\edk2-x86_64-code.fd'
+    if (Test-Path -LiteralPath $candidate) { $OvmfCode = $candidate }
+}
 if ($Build) { & (Join-Path $PSScriptRoot 'build-hybrid.ps1') }
 $image = Join-Path $repo 'build/aunivra-hybrid.img'
 if (-not (Test-Path -LiteralPath $image)) { throw 'Build first with .\scripts\build-hybrid.ps1' }

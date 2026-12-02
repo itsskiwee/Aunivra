@@ -33,6 +33,8 @@ pub enum Error {
     MouseData,
     KeyboardOverflow,
     MouseOverflow,
+    #[allow(dead_code)] // Consumed by the user-mode syscall path.
+    NoDevice,
 }
 
 const ERRORS: [Error; 5] = [
@@ -123,6 +125,9 @@ impl Input {
 }
 
 static mut INPUT: Input = Input::new();
+static KEYBOARD_PRESENT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+static MOUSE_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn wait_event() -> Result<Option<Event>, Error> {
     // SAFETY: CLI excludes both interrupt gates on the single boot CPU. The
@@ -135,6 +140,22 @@ pub fn wait_event() -> Result<Option<Event>, Error> {
         } else {
             asm!("sti", options(nostack));
         }
+        result
+    }
+}
+
+/// Poll the foreground event queue without sleeping, for the user input ABI.
+#[allow(dead_code)] // Referenced from the assembly-backed syscall entry.
+pub fn poll_event() -> Result<Option<Event>, Error> {
+    if !KEYBOARD_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+        && !MOUSE_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(Error::NoDevice);
+    }
+    unsafe {
+        asm!("cli", options(nostack));
+        let result = (*ptr::addr_of_mut!(INPUT)).pop();
+        asm!("sti", options(nostack));
         result
     }
 }
@@ -265,6 +286,8 @@ pub fn initialize() -> Devices {
     if mouse {
         interrupt_controller::unmask(12);
     }
+    KEYBOARD_PRESENT.store(keyboard, core::sync::atomic::Ordering::Relaxed);
+    MOUSE_PRESENT.store(mouse, core::sync::atomic::Ordering::Relaxed);
     Devices { keyboard, mouse }
 }
 

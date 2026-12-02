@@ -17,8 +17,8 @@
 | 8 · Exceptions, interrupts and timer | **Verified in QEMU for single-CPU xAPIC routing and BIOS PIC fallback.** ACPI MADT routing survives identity-map teardown. #UD, #GP error-code, and stack-induced #DF frames are checked on BIOS x86-64, BIOS i686, and UEFI. Timer delivery/EOI, unexpected vector 0x23, and spurious interrupt returns are exercised on those paths. Both BIOS CPU paths also pass with ACPI disabled and the 8259 PIC selected. Physical hardware and UEFI PIC fallback remain unverified. |
 | 9 · Input and events | **Verified for standard PS/2 devices in QEMU.** IRQ1 keyboard and IRQ12 relative pointer events share a bounded FIFO. The suite checks idle wakeup, keyboard errors, overflow and recovery, mouse movement and button changes on all three boot paths, plus boot without an 8042. USB and physical hardware remain untested. |
 | 10 · Framebuffer graphics | **Complete for the specified 24/32-bit GOP/VBE scope.** The kernel allocates 768 tracked pages for a 1024×768 RGB back buffer, maps it before identity teardown, and flushes a clipped dirty bounding rectangle without reading video memory. QEMU fixture checks cover pixels, fills, bitmaps, edge clipping, all four RGB/BGR layouts, scrolling, BIOS VBE x86-64/i686 and UEFI GOP. 16-bit VBE, VGA text fallback, write combining and physical-machine coverage remain deferred. |
-| 11 · User processes and files | **Complete for x86-64 BIOS and UEFI QEMU.** One validated `AUNIVRA/INIT.ELF` runs isolated at ring 3, writes and exits through `int 0x80`, and is recovered/reclaimed after user faults. BIOS reads the FAT16 EFI partition through ATA PIO; UEFI stages the file before ExitBootServices. The acceptance matrix is in [milestone-11-readiness.md](milestone-11-readiness.md). i686 does not launch a user process. |
-| 12 · Interactive shell | **In progress.** The existing framebuffer console now has a command loop and bounded read-only FAT16 path operations; `help`, `ls`, `cd`, `pwd`, `cat`, `echo`, `clear`, x86-64 `run`, and Ctrl+C process interruption are implemented. Runtime command and interruption verification across BIOS and UEFI remain open. Scope is in [milestone-12-graphical-shell.md](milestone-12-graphical-shell.md). |
+| 11 · User processes and files | **Complete for x86-64 BIOS and UEFI QEMU.** One validated `AUNIVRA/INIT.ELF` runs isolated at ring 3, writes and exits through `int 0x80`, and is recovered/reclaimed after user faults. BIOS reads FAT16/FAT32 MBR volumes through ATA PIO or AHCI; UEFI stages the launch file before ExitBootServices. The acceptance matrix is in [milestone-11-readiness.md](milestone-11-readiness.md). i686 does not launch a user process. |
+| 12 · Graphical shell | **In progress.** The movable window and kernel shell pass BIOS x86-64, i686 and UEFI QEMU checks. The separately launchable x86-64 user shell and bounded filesystem syscalls pass BIOS and UEFI; one child ELF can exit, fault or receive Ctrl+C and return to the shell with memory reclaimed. Recursive launches, NVMe support, physical-machine coverage and the Windows-blocked full feature-fixture regressions remain open. See [the milestone plan](milestone-12-graphical-shell.md). |
 
 Milestones 0–11 are complete within these stated boundaries. Milestones 7–9 are verified within the QEMU limits above. Later work includes USB keyboard and mouse, storage drivers beyond the boot device, and physical validation across the hardware matrix.
 
@@ -126,24 +126,79 @@ machine behavior remain outside these measurements.
 
 ## Windows setup
 
-**This machine already has every tool used by the current build and test scripts.** The pinned Rust 1.99.0 GNU toolchain has both x86-64 targets, rustfmt and Clippy. The pinned i686 nightly has `rust-src` and Clippy. Python 3.13.9 runs from PATH. QEMU 11.1.3 and the matching OVMF code image are installed under `C:\msys64\ucrt64`. The scripts with an MSYS2 fallback can already find them. Set the following in PowerShell for the interactive UEFI runners.
-
-```powershell
-$env:AUNIVRA_OVMF_CODE = 'C:\msys64\ucrt64\share\qemu\edk2-x86_64-code.fd'
-& 'C:\msys64\ucrt64\bin\qemu-system-x86_64.exe' --version
-Get-FileHash -LiteralPath $env:AUNIVRA_OVMF_CODE
-```
-
-The firmware SHA-256 for this verification was `33090cc07675baa5190d9f1e84bf5176b33bcbfa9bacac522961150cdb6dbb2a`.
-
-On a new Windows host, install [Rustup](https://rustup.rs/), [Python for Windows](https://www.python.org/downloads/windows/) with the `python` command on PATH, and [MSYS2](https://www.msys2.org/). Install QEMU from the MSYS2 UCRT64 shell with `pacman -S mingw-w64-ucrt-x86_64-qemu` after completing MSYS2's update steps. Then run from the repository root in PowerShell.
+The `rust-toolchain` file pins the GNU Windows host. Install the stable and
+nightly components and targets from the repository root in PowerShell:
 
 ```powershell
 rustup toolchain install 1.99.0-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-none --target x86_64-unknown-uefi --component rustfmt --component clippy
 rustup toolchain install nightly-2026-11-17-x86_64-pc-windows-gnu --profile minimal --component rust-src --component clippy
-rustup target list --installed
+rustup target list --installed --toolchain 1.99.0-x86_64-pc-windows-gnu
 python --version
+qemu-system-x86_64.exe --version
+$env:AUNIVRA_OVMF_CODE = 'C:\msys64\ucrt64\share\qemu\edk2-x86_64-code.fd'
+Test-Path -LiteralPath $env:AUNIVRA_OVMF_CODE
 ```
+
+On a new Windows host, install [Rustup](https://rustup.rs/), [Python for Windows](https://www.python.org/downloads/windows/) with `python` on PATH, and [MSYS2](https://www.msys2.org/). Install QEMU and its EDK2 firmware in the MSYS2 UCRT64 shell after updating MSYS2:
+
+```powershell
+pacman -S mingw-w64-ucrt-x86_64-qemu
+```
+
+For this checkout, Rustup 1.29.3, Rust 1.99.0 GNU, nightly 2026-11-17 GNU,
+Python 3.14.7, and QEMU 11.1.1 were available on 2026-11-30. OVMF is
+`C:\msys64\ucrt64\share\qemu\edk2-x86_64-code.fd`. Format, release check,
+Clippy, hybrid build, BIOS/UEFI shell interaction, and BIOS/UEFI input-syscall
+checks passed. Full feature-fixture builds encountered Windows Application
+Control error 4551 while launching a generated Cargo build script.
+
+## Milestone 12 verification · 2026-11-30
+
+- `python scripts/check-shell.py` passed on SeaBIOS x86-64 (`max`, 32 MiB),
+  SeaBIOS i686 (`pentium2`, 32 MiB), and QEMU Q35/OVMF UEFI (128 MiB) using the
+  FAT16 release image. Its generated FAT32 image also passed BIOS x86-64 and
+  UEFI. Checks cover visible command output, BIOS disk reads, UEFI AHCI runtime
+  reads, staged demo launch, pointer drag, Help/Clear, minimize/restore, missing
+  paths, directory errors, malformed FAT chains, oversized-file rejection,
+  root-confined traversal, app return and process-memory reclamation. It also
+  launches the x86-64 user shell and verifies `pwd`, `cd`, `ls`, `cat` of a
+  short fixture file, nested `run`, child normal exit/fault/Ctrl+C recovery,
+  `exit`, and return to the kernel prompt. PPM
+  screenshots and serial logs are
+  generated under `build/` (`shell-max.ppm` / `shell-max.log`,
+  `shell-uefi.ppm` / `shell-uefi.log`).
+- The shell, window controls and BIOS filesystem edge cases also passed on the
+  Pentium II QEMU model with the i686 kernel at 32 MiB. User applications
+  remain x86-64-only.
+- `python scripts/check-input-syscall.py` passed on both paths. Ring-3 fixtures
+  verified key delivery, pointer delivery with nonzero X motion and a pressed
+  button, empty queue, and invalid user buffer through syscall 2 on BIOS and
+  UEFI. The no-device result passed on BIOS with the 8042 disabled. Ctrl+C
+  interruption returned the ring-3 fixture and reclaimed memory on both paths.
+- `python scripts/check-user-process.py` passed the current BIOS/UEFI user
+  process regressions: normal syscall/exit, divide-fault recovery, supervisor
+  isolation, read-only code, malformed ELF, oversized image and missing file.
+- `cargo fmt --all -- --check`, `cargo check --workspace --release`, and
+  `scripts/build-hybrid.ps1` passed. Clippy was attempted but Windows
+  Application Control blocked generated build scripts with OS error 4551.
+  Current sizes: x86-64 kernel ELF 208,480 bytes; i686 kernel ELF 60,152
+  bytes; UEFI loader 40,448 bytes; user-shell ELF 6,952 bytes; hybrid disk
+  image 15,728,640 bytes.
+- QEMU's measured steady owned memory is 3,428,352 bytes on x86-64 BIOS,
+  3,305,472 bytes on i686 BIOS and 3,440,640 bytes on UEFI, including the four
+  AHCI DMA pages on UEFI. The UEFI
+  loader also reported 46,391,296 bytes of reclaimable loader memory. These
+  are emulated values, not physical-hardware guarantees.
+- The user shell is an x86-64 user ELF, launched from the kernel prompt with
+  `run aunivra/shell.elf`; it returns to the kernel shell on `exit`. Launching
+  recursive child launches remain unsupported. Broader malformed-filesystem
+  coverage, USB input, NVMe and other storage controllers,
+  legacy-display fallback, and physical-machine coverage. The
+  bounded storage parser accepts FAT16/FAT32; BIOS shell checks pass on both
+  formats, and UEFI runtime reads pass through AHCI on both.
+  OVMF reaches the graphical shell at 64 MiB; a 32 MiB attempt produced no
+  serial output, so its failure stage is unknown. Full feature fixtures
+  are blocked by Windows Application Control error 4551.
 
 ## Verification process
 

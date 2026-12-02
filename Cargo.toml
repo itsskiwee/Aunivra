@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/boot-protocol", "crates/kernel", "crates/loader-uefi", "crates/loader-bios", "crates/x86-io"]
+members = ["crates/boot-protocol", "crates/kernel", "crates/loader-uefi", "crates/loader-bios", "crates/x86-io", "crates/user-shell", "crates/tiny-loader", "crates/tiny-kernel"]
 
 [workspace.package]
 version = "0.1.0"

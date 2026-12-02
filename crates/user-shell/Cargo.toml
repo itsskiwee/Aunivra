@@ -1,0 +1,12 @@
+[package]
+name = "aunivra-user-shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aunivra-boot-protocol = { path = "../boot-protocol" }
+
+[[bin]]
+name = "aunivra-user-shell"
+path = "src/main.rs"

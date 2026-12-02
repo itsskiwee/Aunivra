@@ -8,6 +8,10 @@ use crate::{
     emergency_stack, firmware_mapping::Window, page_allocator::PHYSICAL_ADDRESS_LIMIT, serial_hex,
     serial_line, serial_write,
 };
+use aunivra_boot_protocol::{
+    INPUT_EVENT_KEY, INPUT_EVENT_POINTER, INPUT_KEY_ALT, INPUT_KEY_CONTROL, INPUT_KEY_EXTENDED,
+    INPUT_KEY_PRESSED, INPUT_KEY_SHIFT, InputEvent,
+};
 use aunivra_x86_io::serial_byte;
 use core::{
     arch::{asm, global_asm},
@@ -33,6 +37,7 @@ struct Segment {
     start: u64,
     end: u64,
     readable: bool,
+    writable: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -47,6 +52,7 @@ struct ElfSegment {
 #[repr(C, align(16))]
 struct KernelStack([u8; 8192]);
 static mut PROCESS_KERNEL_STACK: KernelStack = KernelStack([0; 8192]);
+static mut CHILD_KERNEL_STACK: KernelStack = KernelStack([0; 8192]);
 #[unsafe(no_mangle)]
 static mut USER_KERNEL_ROOT: u64 = 0;
 #[unsafe(no_mangle)]
@@ -67,6 +73,7 @@ static mut PROCESS_SEGMENTS: [Segment; MAX_SEGMENTS] = [Segment {
     start: 0,
     end: 0,
     readable: false,
+    writable: false,
 }; MAX_SEGMENTS];
 static mut PROCESS_SEGMENT_COUNT: usize = 0;
 static mut PROCESS_OWNED: [u64; MAX_OWNED_PAGES] = [0; MAX_OWNED_PAGES];
@@ -77,6 +84,55 @@ static mut PROCESS_NX: bool = false;
 static mut PROCESS_BASELINE_ALLOCATED: u64 = 0;
 static PROCESS_RUNNING: AtomicBool = AtomicBool::new(false);
 static PROCESS_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static PROCESS_FAULTED: AtomicBool = AtomicBool::new(false);
+static NESTED_PROCESS: AtomicBool = AtomicBool::new(false);
+
+struct SavedProcess {
+    segments: [Segment; MAX_SEGMENTS],
+    segment_count: usize,
+    owned: [u64; MAX_OWNED_PAGES],
+    owned_count: usize,
+    user_root: u64,
+    entry: u64,
+    nx: bool,
+    baseline_allocated: u64,
+    kernel_root: u64,
+    return_rsp: u64,
+    kernel_rbx: u64,
+    kernel_rbp: u64,
+    kernel_r12: u64,
+    kernel_r13: u64,
+    kernel_r14: u64,
+    kernel_r15: u64,
+    interrupted: bool,
+    faulted: bool,
+}
+
+static mut PARENT_PROCESS: SavedProcess = SavedProcess {
+    segments: [Segment {
+        start: 0,
+        end: 0,
+        readable: false,
+        writable: false,
+    }; MAX_SEGMENTS],
+    segment_count: 0,
+    owned: [0; MAX_OWNED_PAGES],
+    owned_count: 0,
+    user_root: 0,
+    entry: 0,
+    nx: false,
+    baseline_allocated: 0,
+    kernel_root: 0,
+    return_rsp: 0,
+    kernel_rbx: 0,
+    kernel_rbp: 0,
+    kernel_r12: 0,
+    kernel_r13: 0,
+    kernel_r14: 0,
+    kernel_r15: 0,
+    interrupted: false,
+    faulted: false,
+};
 
 unsafe extern "C" {
     fn user_enter(root: u64, instruction: u64, user_stack: u64, kernel_root: u64);
@@ -110,6 +166,7 @@ pub fn prepare_init(image: &[u8], kernel_root: u64) -> bool {
                     start: source.address,
                     end: source.address + source.memory_size,
                     readable: source.flags & PF_R != 0,
+                    writable: source.flags & PF_W != 0,
                 });
         }
         PROCESS_NX = nx_enabled();
@@ -132,23 +189,28 @@ pub fn prepare_init(image: &[u8], kernel_root: u64) -> bool {
 }
 
 pub fn enter_init(kernel_root: u64) -> bool {
-    let user_root = unsafe { PROCESS_USER_ROOT };
-    let entry = unsafe { PROCESS_ENTRY };
-    if user_root == 0 || entry == 0 {
-        return false;
-    }
-    serial_line("AUNIVRA: USER_PROCESS_ENTER");
     let kernel_stack_top = unsafe {
         (&raw mut PROCESS_KERNEL_STACK)
             .cast::<u8>()
             .add(8192)
             .addr()
     };
+    enter_init_on_stack(kernel_root, kernel_stack_top)
+}
+
+fn enter_init_on_stack(kernel_root: u64, kernel_stack_top: usize) -> bool {
+    let user_root = unsafe { PROCESS_USER_ROOT };
+    let entry = unsafe { PROCESS_ENTRY };
+    if user_root == 0 || entry == 0 {
+        return false;
+    }
+    serial_line("AUNIVRA: USER_PROCESS_ENTER");
     emergency_stack::set_kernel_stack(kernel_stack_top);
     // Keep the entry setup atomic with respect to IRQs. user_enter restores
     // IF as part of the ring-3 iret frame after saving the return context.
     unsafe { asm!("cli", options(nostack)) };
     PROCESS_INTERRUPTED.store(false, Ordering::Release);
+    PROCESS_FAULTED.store(false, Ordering::Release);
     PROCESS_RUNNING.store(true, Ordering::Release);
     // SAFETY: the root contains validated user mappings and supervisor-only
     // kernel mappings; the TSS points at the dedicated mapped kernel stack.
@@ -458,11 +520,289 @@ pub fn syscall_dispatch(frame: *mut u64) {
                 0
             }
         }
+        2 => {
+            let address = unsafe { frame.add(10).read() };
+            if !valid_user_write(address, core::mem::size_of::<InputEvent>()) {
+                u64::MAX
+            } else {
+                match crate::input::poll_event() {
+                    Ok(None) => 1,
+                    Err(crate::input::Error::NoDevice) => 2,
+                    Err(_) => 3,
+                    Ok(Some(event)) => {
+                        let record = match event {
+                            crate::input::Event::Key(key) => {
+                                let mut flags = 0;
+                                if key.pressed {
+                                    flags |= INPUT_KEY_PRESSED;
+                                }
+                                if key.extended {
+                                    flags |= INPUT_KEY_EXTENDED;
+                                }
+                                if key.shift {
+                                    flags |= INPUT_KEY_SHIFT;
+                                }
+                                if key.control {
+                                    flags |= INPUT_KEY_CONTROL;
+                                }
+                                if key.alt {
+                                    flags |= INPUT_KEY_ALT;
+                                }
+                                InputEvent {
+                                    kind: INPUT_EVENT_KEY,
+                                    flags,
+                                    code: u32::from(key.scan_code),
+                                    character: u32::from(key.character.unwrap_or(0)),
+                                    ..InputEvent::default()
+                                }
+                            }
+                            crate::input::Event::Pointer(pointer) => {
+                                let event = InputEvent {
+                                    kind: INPUT_EVENT_POINTER,
+                                    dx: i32::from(pointer.dx),
+                                    dy: i32::from(pointer.dy),
+                                    buttons: u32::from(pointer.buttons),
+                                    ..InputEvent::default()
+                                };
+                                match crate::gui::handle(crate::mouse::PointerEvent {
+                                    dx: pointer.dx,
+                                    dy: pointer.dy,
+                                    buttons: pointer.buttons,
+                                }) {
+                                    crate::gui::Action::Help => {
+                                        crate::graphics::print(format_args!(
+                                            "Commands: help pwd ls cd cat echo clear version exit\n"
+                                        ));
+                                    }
+                                    crate::gui::Action::Clear => crate::graphics::clear_console(),
+                                    crate::gui::Action::None => {}
+                                }
+                                crate::gui::redraw();
+                                event
+                            }
+                        };
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                (&record as *const InputEvent).cast::<u8>(),
+                                address as *mut u8,
+                                core::mem::size_of::<InputEvent>(),
+                            );
+                        }
+                        0
+                    }
+                }
+            }
+        }
+        3 | 4 | 5 => {
+            let path_address = unsafe { frame.add(10).read() };
+            let path_length = unsafe { frame.add(11).read() as usize };
+            if path_length == 0 || path_length >= 128 || !valid_user_read(path_address, path_length)
+            {
+                u64::MAX
+            } else {
+                let mut path = [0u8; 128];
+                for (offset, byte) in path[..path_length].iter_mut().enumerate() {
+                    *byte = unsafe { ptr::read_volatile((path_address as *const u8).add(offset)) };
+                }
+                let path = &path[..path_length];
+                match crate::boot_files::Volume::open() {
+                    Ok(volume) if number == 5 => match volume.is_directory(path) {
+                        Ok(true) => 0,
+                        Ok(false) => 1,
+                        Err(_) => u64::MAX,
+                    },
+                    Ok(volume) => {
+                        let output_address = unsafe { frame.add(12).read() };
+                        let output_length = unsafe { frame.add(13).read() as usize };
+                        if output_length == 0
+                            || output_length > 2048
+                            || !valid_user_write(output_address, output_length)
+                        {
+                            u64::MAX
+                        } else {
+                            let mut output = [0u8; 2048];
+                            let result = if number == 3 {
+                                volume.list(path, &mut output[..output_length])
+                            } else {
+                                volume.read_file(path, &mut output[..output_length])
+                            };
+                            match result {
+                                Ok(length) => {
+                                    for (offset, byte) in output[..length].iter().enumerate() {
+                                        unsafe {
+                                            ptr::write_volatile(
+                                                (output_address as *mut u8).add(offset),
+                                                *byte,
+                                            );
+                                        }
+                                    }
+                                    length as u64
+                                }
+                                Err(_) => u64::MAX,
+                            }
+                        }
+                    }
+                    Err(_) => u64::MAX,
+                }
+            }
+        }
+        8 => {
+            let address = unsafe { frame.add(10).read() };
+            let length = unsafe { frame.add(11).read() as usize };
+            if length == 0 || length >= 128 || !valid_user_read(address, length) {
+                u64::MAX
+            } else {
+                let mut path = [0u8; 128];
+                for (offset, byte) in path[..length].iter_mut().enumerate() {
+                    *byte = unsafe { ptr::read_volatile((address as *const u8).add(offset)) };
+                }
+                run_child(&path[..length])
+            }
+        }
+        6 => {
+            crate::graphics::clear_console();
+            crate::gui::redraw();
+            0
+        }
+        7 => {
+            crate::graphics::backspace();
+            crate::gui::redraw();
+            0
+        }
         _ => u64::MAX,
     };
     unsafe {
         frame.add(14).write(result);
     }
+}
+
+/// Run one child ELF from a user shell and return to its saved syscall frame.
+/// A second TSS stack keeps child interrupts from overwriting the parent's
+/// in-flight ring-3 interrupt frame. Recursive child launches are rejected.
+fn run_child(path: &[u8]) -> u64 {
+    if NESTED_PROCESS.swap(true, Ordering::AcqRel) {
+        return u64::MAX;
+    }
+    let image = match crate::boot_files::load_program(path) {
+        Ok(image) => image,
+        Err(_) => {
+            NESTED_PROCESS.store(false, Ordering::Release);
+            return u64::MAX;
+        }
+    };
+
+    let parent_root: usize;
+    unsafe {
+        asm!("mov {}, cr3", out(reg) parent_root, options(nomem, nostack, preserves_flags));
+    }
+    save_parent_process();
+    let kernel_root = unsafe { USER_KERNEL_ROOT };
+    let launched = prepare_init(image, kernel_root);
+    let completed = if launched {
+        let child_stack_top =
+            unsafe { (&raw mut CHILD_KERNEL_STACK).cast::<u8>().add(8192).addr() };
+        enter_init_on_stack(kernel_root, child_stack_top)
+    } else {
+        false
+    };
+    let child_interrupted = PROCESS_INTERRUPTED.swap(false, Ordering::AcqRel);
+    let child_faulted = PROCESS_FAULTED.load(Ordering::Acquire);
+    let parent_stack_top = unsafe {
+        (&raw mut PROCESS_KERNEL_STACK)
+            .cast::<u8>()
+            .add(8192)
+            .addr()
+    };
+    emergency_stack::set_kernel_stack(parent_stack_top);
+    restore_parent_process();
+    unsafe {
+        asm!("mov cr3, {root}", root = in(reg) parent_root, options(nostack, preserves_flags));
+    }
+    NESTED_PROCESS.store(false, Ordering::Release);
+    if completed && !child_interrupted && !child_faulted {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+fn save_parent_process() {
+    let saved = ptr::addr_of_mut!(PARENT_PROCESS);
+    unsafe {
+        ptr::copy_nonoverlapping(
+            ptr::addr_of!(PROCESS_SEGMENTS),
+            ptr::addr_of_mut!((*saved).segments),
+            1,
+        );
+        ptr::copy_nonoverlapping(
+            ptr::addr_of!(PROCESS_OWNED),
+            ptr::addr_of_mut!((*saved).owned),
+            1,
+        );
+        (*saved).segment_count = PROCESS_SEGMENT_COUNT;
+        (*saved).owned_count = PROCESS_OWNED_COUNT;
+        (*saved).user_root = PROCESS_USER_ROOT;
+        (*saved).entry = PROCESS_ENTRY;
+        (*saved).nx = PROCESS_NX;
+        (*saved).baseline_allocated = PROCESS_BASELINE_ALLOCATED;
+        (*saved).kernel_root = USER_KERNEL_ROOT;
+        (*saved).return_rsp = USER_RETURN_RSP;
+        (*saved).kernel_rbx = USER_KERNEL_RBX;
+        (*saved).kernel_rbp = USER_KERNEL_RBP;
+        (*saved).kernel_r12 = USER_KERNEL_R12;
+        (*saved).kernel_r13 = USER_KERNEL_R13;
+        (*saved).kernel_r14 = USER_KERNEL_R14;
+        (*saved).kernel_r15 = USER_KERNEL_R15;
+        (*saved).interrupted = PROCESS_INTERRUPTED.load(Ordering::Acquire);
+        (*saved).faulted = PROCESS_FAULTED.load(Ordering::Acquire);
+    }
+}
+
+fn restore_parent_process() {
+    let saved = ptr::addr_of!(PARENT_PROCESS);
+    unsafe {
+        ptr::copy_nonoverlapping(
+            ptr::addr_of!((*saved).segments),
+            ptr::addr_of_mut!(PROCESS_SEGMENTS),
+            1,
+        );
+        ptr::copy_nonoverlapping(
+            ptr::addr_of!((*saved).owned),
+            ptr::addr_of_mut!(PROCESS_OWNED),
+            1,
+        );
+        PROCESS_SEGMENT_COUNT = (*saved).segment_count;
+        PROCESS_OWNED_COUNT = (*saved).owned_count;
+        PROCESS_USER_ROOT = (*saved).user_root;
+        PROCESS_ENTRY = (*saved).entry;
+        PROCESS_NX = (*saved).nx;
+        PROCESS_BASELINE_ALLOCATED = (*saved).baseline_allocated;
+        USER_KERNEL_ROOT = (*saved).kernel_root;
+        USER_RETURN_RSP = (*saved).return_rsp;
+        USER_KERNEL_RBX = (*saved).kernel_rbx;
+        USER_KERNEL_RBP = (*saved).kernel_rbp;
+        USER_KERNEL_R12 = (*saved).kernel_r12;
+        USER_KERNEL_R13 = (*saved).kernel_r13;
+        USER_KERNEL_R14 = (*saved).kernel_r14;
+        USER_KERNEL_R15 = (*saved).kernel_r15;
+        PROCESS_INTERRUPTED.store((*saved).interrupted, Ordering::Release);
+        PROCESS_FAULTED.store((*saved).faulted, Ordering::Release);
+        PROCESS_RUNNING.store(true, Ordering::Release);
+    }
+}
+
+fn valid_user_write(address: u64, length: usize) -> bool {
+    let Some(end) = address.checked_add(length as u64) else {
+        return false;
+    };
+    if length == 0 {
+        return true;
+    }
+    let count = unsafe { PROCESS_SEGMENT_COUNT };
+    let segments = unsafe { &*ptr::addr_of!(PROCESS_SEGMENTS) };
+    segments[..count]
+        .iter()
+        .any(|segment| segment.writable && address >= segment.start && end <= segment.end)
 }
 
 fn valid_user_read(address: u64, length: usize) -> bool {
@@ -480,6 +820,7 @@ fn valid_user_read(address: u64, length: usize) -> bool {
 }
 
 pub fn user_exception(vector: u8, error: u64, ip: u64) -> ! {
+    PROCESS_FAULTED.store(true, Ordering::Release);
     serial_write("AUNIVRA: USER_FAULT vector=0x");
     serial_hex(vector as u64);
     serial_write(" error=0x");

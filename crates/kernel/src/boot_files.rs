@@ -1,34 +1,20 @@
-//! Bounded, read-only access to the FAT16 boot volume.
+//! Bounded, read-only access to FAT16/FAT32 boot volumes.
 //!
 //! Storage access is synchronous and belongs on the foreground kernel path,
-//! never in an interrupt handler. The current device path is primary-master
-//! ATA LBA28 PIO, shared by BIOS and the QEMU UEFI disk configuration.
+//! never in an interrupt handler. x86-64 uses a discovered AHCI SATA controller
+//! with DMA when available, then falls back to primary-master ATA LBA28 PIO.
 
 #[cfg(target_arch = "x86_64")]
 use aunivra_boot_protocol::BootInfo;
-use aunivra_x86_io::{inb, inw, outb};
-
 const SECTOR: usize = 512;
-const ATA_DATA: u16 = 0x1f0;
-const ATA_SECTOR_COUNT: u16 = 0x1f2;
-const ATA_LBA0: u16 = 0x1f3;
-const ATA_LBA1: u16 = 0x1f4;
-const ATA_LBA2: u16 = 0x1f5;
-const ATA_DRIVE: u16 = 0x1f6;
-const ATA_STATUS: u16 = 0x1f7;
-const ATA_COMMAND: u16 = 0x1f7;
-const ATA_READ: u8 = 0x20;
-const ATA_BUSY: u8 = 0x80;
-const ATA_READY: u8 = 0x40;
-const ATA_ERROR: u8 = 0x01;
-const ATA_DRQ: u8 = 0x08;
-const POLL_LIMIT: usize = 1_000_000;
 const MAX_DIRECTORY_CLUSTERS: u32 = 256;
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
 const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR;
 
 #[cfg(target_arch = "x86_64")]
 static mut INIT_FILE: [u8; MAX_FILE_BYTES] = [0; MAX_FILE_BYTES];
+#[cfg(target_arch = "x86_64")]
+static mut INIT_FILE_LENGTH: usize = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -71,10 +57,12 @@ pub struct Volume {
     fat_sectors: u64,
     root_lba: u64,
     root_entries: u64,
+    root_cluster: Option<u32>,
     root_sectors: u64,
     data_lba: u64,
     sectors_per_cluster: u64,
     cluster_count: u32,
+    fat32: bool,
 }
 
 impl Volume {
@@ -111,15 +99,24 @@ impl Volume {
         let fat_count = sector[16] as u64;
         let root_entries = u16::from_le_bytes([sector[17], sector[18]]) as u64;
         let total16 = u16::from_le_bytes([sector[19], sector[20]]) as u64;
-        let fat_sectors = u16::from_le_bytes([sector[22], sector[23]]) as u64;
+        let fat16_sectors = u16::from_le_bytes([sector[22], sector[23]]) as u64;
         let total32 = u32::from_le_bytes(sector[32..36].try_into().unwrap()) as u64;
         let total = if total16 != 0 { total16 } else { total32 };
+        let fat32 = fat16_sectors == 0;
+        let fat_sectors = if fat32 {
+            u32::from_le_bytes(sector[36..40].try_into().unwrap()) as u64
+        } else {
+            fat16_sectors
+        };
+        let root_cluster =
+            fat32.then(|| u32::from_le_bytes(sector[44..48].try_into().unwrap()) & 0x0fff_ffff);
         if bytes_per_sector != SECTOR
             || sectors_per_cluster == 0
             || !sectors_per_cluster.is_power_of_two()
             || reserved == 0
             || !(1..=2).contains(&fat_count)
-            || root_entries == 0
+            || (!fat32 && root_entries == 0)
+            || (fat32 && (root_entries != 0 || root_cluster.is_none_or(|cluster| cluster < 2)))
             || fat_sectors == 0
             || total == 0
             || total > volume_sectors
@@ -142,11 +139,17 @@ impl Volume {
             return Err(Error::InvalidVolume);
         }
         let cluster_count = (total - data_start) / sectors_per_cluster;
-        if !(4085..65525).contains(&cluster_count)
-            || cluster_count + 2
-                > fat_sectors
-                    .checked_mul((SECTOR / 2) as u64)
-                    .ok_or(Error::InvalidVolume)?
+        let fat_capacity = fat_sectors
+            .checked_mul((SECTOR / if fat32 { 4 } else { 2 }) as u64)
+            .ok_or(Error::InvalidVolume)?;
+        let valid_cluster_count = if fat32 {
+            (65525..0x0fff_fff5).contains(&cluster_count)
+        } else {
+            (4085..65525).contains(&cluster_count)
+        };
+        if !valid_cluster_count
+            || cluster_count + 2 > fat_capacity
+            || root_cluster.is_some_and(|cluster| cluster as u64 >= cluster_count + 2)
         {
             return Err(Error::InvalidVolume);
         }
@@ -163,12 +166,14 @@ impl Volume {
                 .and_then(|value| value.checked_add(fat_count.checked_mul(fat_sectors)?))
                 .ok_or(Error::InvalidVolume)?,
             root_entries,
+            root_cluster,
             root_sectors,
             data_lba: volume_lba
                 .checked_add(data_start)
                 .ok_or(Error::InvalidVolume)?,
             sectors_per_cluster,
             cluster_count: cluster_count as u32,
+            fat32,
         })
     }
 
@@ -258,7 +263,7 @@ impl Volume {
             }
             let next = self.next_cluster(cluster)?;
             if index + 1 == needed_clusters {
-                if !(0xfff8..=0xffff).contains(&next) {
+                if !self.is_end_cluster(next) {
                     return Err(Error::Corrupt);
                 }
             } else if next < 2 || next >= self.cluster_count + 2 {
@@ -323,18 +328,21 @@ impl Volume {
         let mut sector = [0u8; SECTOR];
         match directory {
             Directory::Root => {
+                if let Some(cluster) = self.root_cluster {
+                    return self.scan_directory(Directory::Cluster(cluster), visit);
+                }
                 let mut index = 0u64;
                 for offset in 0..self.root_sectors {
                     self.read_volume_sector(self.root_lba + offset, &mut sector)?;
-                    for raw in sector.chunks_exact(32) {
+                    for raw in sector.as_chunks::<32>().0 {
                         if index >= self.root_entries || raw[0] == 0 {
                             return Ok(());
                         }
                         index += 1;
-                        if let Some(entry) = decode_entry(raw) {
-                            if !visit(entry)? {
-                                return Ok(());
-                            }
+                        if let Some(entry) = decode_entry(raw, self.fat32)
+                            && !visit(entry)?
+                        {
+                            return Ok(());
                         }
                     }
                 }
@@ -347,19 +355,19 @@ impl Volume {
                     let first = self.cluster_lba(cluster)?;
                     for offset in 0..self.sectors_per_cluster {
                         self.read_volume_sector(first + offset, &mut sector)?;
-                        for raw in sector.chunks_exact(32) {
+                        for raw in sector.as_chunks::<32>().0 {
                             if raw[0] == 0 {
                                 return Ok(());
                             }
-                            if let Some(entry) = decode_entry(raw) {
-                                if !visit(entry)? {
-                                    return Ok(());
-                                }
+                            if let Some(entry) = decode_entry(raw, self.fat32)
+                                && !visit(entry)?
+                            {
+                                return Ok(());
                             }
                         }
                     }
                     match self.next_cluster(cluster)? {
-                        0xfff8..=0xffff => return Ok(()),
+                        next if self.is_end_cluster(next) => return Ok(()),
                         next if next >= 2 && next < self.cluster_count + 2 => cluster = next,
                         _ => return Err(Error::Corrupt),
                     }
@@ -385,7 +393,8 @@ impl Volume {
     }
 
     fn next_cluster(&self, cluster: u32) -> Result<u32, Error> {
-        let byte = (cluster as u64).checked_mul(2).ok_or(Error::Corrupt)?;
+        let width = if self.fat32 { 4 } else { 2 };
+        let byte = (cluster as u64).checked_mul(width).ok_or(Error::Corrupt)?;
         let fat_sector = byte / SECTOR as u64;
         if fat_sector >= self.fat_sectors {
             return Err(Error::Corrupt);
@@ -394,7 +403,19 @@ impl Volume {
         let mut sector = [0u8; SECTOR];
         self.read_volume_sector(lba, &mut sector)?;
         let offset = (byte % SECTOR as u64) as usize;
-        Ok(u16::from_le_bytes([sector[offset], sector[offset + 1]]) as u32)
+        Ok(if self.fat32 {
+            u32::from_le_bytes(sector[offset..offset + 4].try_into().unwrap()) & 0x0fff_ffff
+        } else {
+            u16::from_le_bytes([sector[offset], sector[offset + 1]]) as u32
+        })
+    }
+
+    fn is_end_cluster(&self, cluster: u32) -> bool {
+        if self.fat32 {
+            cluster >= 0x0fff_fff8
+        } else {
+            cluster >= 0x0000_fff8
+        }
     }
 
     fn read_volume_sector(&self, lba: u64, output: &mut [u8; SECTOR]) -> Result<(), Error> {
@@ -433,6 +454,7 @@ pub fn load_init(info: &BootInfo) -> Option<&'static [u8]> {
                 image.as_mut_ptr(),
                 info.user_image_size as usize,
             );
+            INIT_FILE_LENGTH = info.user_image_size as usize;
         }
         return Some(&image[..info.user_image_size as usize]);
     }
@@ -444,10 +466,17 @@ pub fn load_program(path: &[u8]) -> Result<&'static [u8], Error> {
     let image = unsafe { &mut *core::ptr::addr_of_mut!(INIT_FILE) };
     let volume = Volume::open()?;
     let length = volume.read_file(path, image)?;
+    unsafe { INIT_FILE_LENGTH = length };
     Ok(&image[..length])
 }
 
-fn decode_entry(raw: &[u8]) -> Option<Entry> {
+#[cfg(target_arch = "x86_64")]
+pub fn cached_init() -> Option<&'static [u8]> {
+    let length = unsafe { INIT_FILE_LENGTH };
+    (length != 0).then(|| unsafe { &*core::ptr::addr_of!(INIT_FILE) }[..length].as_ref())
+}
+
+fn decode_entry(raw: &[u8], fat32: bool) -> Option<Entry> {
     if raw.len() != 32 || raw[0] == 0xe5 || raw[11] & 0x08 != 0 || raw[11] == 0x0f {
         return None;
     }
@@ -479,7 +508,12 @@ fn decode_entry(raw: &[u8]) -> Option<Entry> {
         name,
         name_len,
         directory: raw[11] & 0x10 != 0,
-        cluster: u16::from_le_bytes([raw[26], raw[27]]) as u32,
+        cluster: u16::from_le_bytes([raw[26], raw[27]]) as u32
+            | if fat32 {
+                (u16::from_le_bytes([raw[20], raw[21]]) as u32) << 16
+            } else {
+                0
+            },
         size: u32::from_le_bytes(raw[28..32].try_into().ok()?) as usize,
     })
 }
@@ -517,7 +551,7 @@ fn short_name(name: &[u8]) -> Option<[u8; 11]> {
             return None;
         }
         let target = if let Some(dot) = dot {
-            if index - dot - 1 >= 3 {
+            if index - dot > 3 {
                 return None;
             }
             8 + index - dot - 1
@@ -533,43 +567,5 @@ fn short_name(name: &[u8]) -> Option<[u8; 11]> {
 }
 
 fn read_sector(lba: u64, output: &mut [u8; SECTOR]) -> Result<(), Error> {
-    if lba >= (1 << 28) {
-        return Err(Error::Io);
-    }
-    unsafe {
-        if !wait_status(|status| status & ATA_BUSY == 0)? {
-            return Err(Error::Io);
-        }
-        outb(ATA_DRIVE, 0xe0 | ((lba >> 24) as u8 & 0x0f));
-        outb(ATA_SECTOR_COUNT, 1);
-        outb(ATA_LBA0, lba as u8);
-        outb(ATA_LBA1, (lba >> 8) as u8);
-        outb(ATA_LBA2, (lba >> 16) as u8);
-        outb(ATA_COMMAND, ATA_READ);
-        if !wait_status(|status| status & ATA_BUSY == 0 && status & ATA_DRQ != 0)? {
-            return Err(Error::Io);
-        }
-        for words in output.chunks_exact_mut(2) {
-            words.copy_from_slice(&inw(ATA_DATA).to_le_bytes());
-        }
-        let status = inb(ATA_STATUS);
-        if status & (ATA_ERROR | ATA_BUSY) != 0 || status & ATA_READY == 0 {
-            return Err(Error::Io);
-        }
-    }
-    Ok(())
-}
-
-unsafe fn wait_status(mut ready: impl FnMut(u8) -> bool) -> Result<bool, Error> {
-    for _ in 0..POLL_LIMIT {
-        let status = unsafe { inb(ATA_STATUS) };
-        if status == 0 || status == 0xff || status & ATA_ERROR != 0 {
-            return Ok(false);
-        }
-        if ready(status) {
-            return Ok(true);
-        }
-        core::hint::spin_loop();
-    }
-    Err(Error::Io)
+    crate::storage::read_sector(lba, output).map_err(|()| Error::Io)
 }

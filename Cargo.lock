@@ -28,6 +28,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aunivra-tiny-kernel"
+version = "0.1.0"
+
+[[package]]
+name = "aunivra-tiny-loader"
+version = "0.1.0"
+
+[[package]]
+name = "aunivra-user-shell"
+version = "0.1.0"
+dependencies = [
+ "aunivra-boot-protocol",
+]
+
+[[package]]
 name = "aunivra-x86-io"
 version = "0.1.0"
 

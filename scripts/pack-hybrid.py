@@ -100,6 +100,13 @@ def make_fat16(files: dict[str, bytes], total_sectors: int) -> bytes:
     aunivra.children.append(Node("KERNEL64.ELF", files["AUNIVRA/KERNEL64.ELF"]))
     if "AUNIVRA/INIT.ELF" in files:
         aunivra.children.append(Node("INIT.ELF", files["AUNIVRA/INIT.ELF"]))
+    if "AUNIVRA/SHELL.ELF" in files:
+        aunivra.children.append(Node("SHELL.ELF", files["AUNIVRA/SHELL.ELF"]))
+    for path, data in files.items():
+        if path.startswith("AUNIVRA/") and path.rsplit("/", 1)[-1] not in {
+            "KERNEL64.ELF", "INIT.ELF", "SHELL.ELF"
+        }:
+            aunivra.children.append(Node(path.rsplit("/", 1)[-1], data))
 
     def allocate(node: Node):
         nonlocal next_cluster
@@ -183,6 +190,8 @@ def main():
     parser.add_argument("--uefi-loader", type=Path, required=True)
     parser.add_argument("--kernel-elf", type=Path, required=True)
     parser.add_argument("--user-elf", type=Path)
+    parser.add_argument("--extra-file", action="append", default=[], metavar="NAME=PATH",
+                        help="add a short-name file inside the AUNIVRA directory")
     parser.add_argument("--omit-user", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
@@ -238,6 +247,15 @@ def main():
         fat_files["AUNIVRA/INIT.ELF"] = args.user_elf.read_bytes()
     elif not args.omit_user:
         raise ValueError("--user-elf is required unless --omit-user is set")
+    for item in args.extra_file:
+        name, separator, source = item.partition("=")
+        if not separator or not source or "/" in name or "\\" in name:
+            raise ValueError(f"invalid extra file, expected NAME=PATH: {item}")
+        short_name(name)
+        key = f"AUNIVRA/{name}"
+        if key in fat_files:
+            raise ValueError(f"duplicate FAT path: {key}")
+        fat_files[key] = Path(source).read_bytes()
     fat_volume = make_fat16(fat_files, FAT_PARTITION_SECTORS)
     partition_offset = BIOS_PARTITION_LBA * SECTOR
     image[partition_offset:partition_offset + len(fat_volume)] = fat_volume

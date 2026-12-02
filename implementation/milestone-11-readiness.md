@@ -11,10 +11,11 @@ and OVMF operation below the tested 64 MiB are unverified.
   loader.
 - The process uses the existing physical page allocator, paging root, IDT,
   emergency stack/TSS, serial output and framebuffer console.
-- BIOS storage support is limited to synchronous primary-master ATA LBA28 PIO
-  reads and the FAT16 partition marked `0xEF` in the MBR. UEFI uses its
-  firmware filesystem before `ExitBootServices` and hands a copied image to the
-  kernel. Both select the regular file `AUNIVRA/INIT.ELF`.
+- The x86-64 kernel uses a discovered AHCI controller with DMA when available,
+  falling back to primary-master ATA LBA28 PIO. The i686 kernel uses ATA PIO.
+  UEFI stages the launch ELF through its firmware filesystem before
+  `ExitBootServices`; the kernel uses AHCI for later runtime reads. The MBR
+  partition type is `0xEF`. Both paths select `AUNIVRA/INIT.ELF`.
 - The user ELF file is capped at 64 KiB. UEFI copies it into pages tagged for
   reclamation; BIOS reads it into a bounded kernel buffer. Disk access occurs
   before interrupts are enabled. There is no writable filesystem, general
@@ -33,8 +34,20 @@ and OVMF operation below the tested 64 MiB are unverified.
 - Ring 3 uses dedicated GDT selectors, a TSS kernel stack, and an interrupt
   gate at vector `0x80`. Syscall number is in `rax`: `0` exits with status in
   `rdi`; `1` writes `rsi` bytes at the user address in `rdi` (maximum 1024
-  bytes). Unknown syscall numbers return `u64::MAX`. User pointers are checked
-  against mapped process ranges before reading.
+  bytes); `2` polls one input event and copies the fixed-width
+  `aunivra_boot_protocol::InputEvent` record to a writable user address in
+  `rdi`. Return values for syscall 2 are 0 (event), 1 (empty), 2 (no input
+  devices), 3 (input error), or `u64::MAX` (invalid output range). Unknown
+  syscalls return `u64::MAX`. User pointers are checked against mapped process
+  ranges before access.
+- Syscalls `3` and `4` list a directory or read a file using path address/length
+  in `rdi`/`rsi` and output address/capacity in `rdx`/`rcx` (maximum output
+  2 KiB); `5` checks whether a path names a directory (`0` yes, `1` no,
+  `u64::MAX` error); `6` clears the console and `7` backspaces. The
+  `aunivra-user-shell` ELF uses these calls for `help`, `pwd`, `ls`, `cd`,
+  `cat`, `run`, `echo`, `clear`, `version` and `exit`. Syscall `8` runs one
+  bounded child ELF while preserving the parent shell context and resumes the
+  shell after exit, fault or Ctrl+C; recursive child launches are rejected.
 - User exceptions, including divide and supervisor-page access faults, report
   the fault and terminate only the process. The kernel resumes its main loop.
   Kernel exceptions remain fatal. With NX supported, non-executable user
@@ -49,16 +62,19 @@ fault recovery, attempted supervisor access, writes to read-only code, invalid
 and truncated ELF files, oversized files, and the missing BIOS file case. The
 suite also confirms that all process-owned pages are reclaimed after exit or
 fault. UEFI missing-file behavior follows its firmware handoff and kernel
-fallback; the negative missing-file fixture is BIOS-only.
+fallback; the negative missing-file fixture is BIOS-only. A separate OVMF
+smoke check at 64 MiB reached the graphical shell; at 32 MiB the serial log
+remained empty, leaving the failure stage unknown.
 
 At the post-boot allocation checkpoint, the process owns 36 KiB on BIOS
 x86-64 and 40 KiB on UEFI, including its image, user/kernel stacks, and page
 tables. `USER_MEMORY_RECLAIMED` confirms that this allocation returns to the
 pre-process baseline after every tested exit/fault path.
 
-The current release artifacts are 171,488 bytes for the x86-64 kernel ELF,
-166,672 bytes for its BIOS flat payload, 40,448 bytes for the UEFI loader,
-4,180 bytes for `INIT.ELF`, and 15,728,640 bytes for the hybrid disk image.
+Current release artifacts are 208,480 bytes for the x86-64 kernel ELF,
+191,376 bytes for its BIOS flat payload, 60,152 bytes for the i686 kernel,
+40,448 bytes for the UEFI loader, 4,244 bytes for `INIT.ELF`, and 15,728,640
+bytes for the hybrid disk image.
 
 The M8–M10 regressions are run with `python scripts/check-boot.py`,
 `python scripts/check-allocator.py`, and `python scripts/check-graphics.py`,
@@ -72,6 +88,9 @@ for the final test results and artifact details.
 This is one cooperative process, started after kernel device initialization;
 there is no process scheduler or user-level shell. BIOS file reads assume the
 primary master is the boot disk, as in the tested image configuration. The
-FAT16 parser is scoped to this image layout. Physical machines, unusual FAT16
-media, alternate ATA devices, UEFI missing-file diagnostics, and CPUs without
-NX have not been exercised on hardware.
+The parser supports FAT16 and FAT32. `python scripts/check-shell.py` exercises
+BIOS reads, malformed chains, shell commands and app launch on the release
+FAT16 image and a generated FAT32 image. UEFI runtime reads pass through AHCI
+on both formats. Physical machines, unusual FAT media, alternate ATA devices,
+UEFI missing-file diagnostics, and CPUs without NX have not been exercised on
+hardware.

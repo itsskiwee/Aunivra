@@ -10,6 +10,7 @@ mod boot_files;
 mod emergency_stack;
 mod firmware_mapping;
 pub mod graphics;
+mod gui;
 mod idt;
 mod input;
 mod interrupt_controller;
@@ -19,6 +20,7 @@ mod page_allocator;
 mod paging;
 mod pic;
 mod shell;
+mod storage;
 mod timer;
 #[cfg(target_arch = "x86_64")]
 mod user_process;
@@ -114,6 +116,7 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     } else {
         serial_line("AUNIVRA: FRAMEBUFFER_UNAVAILABLE");
     }
+    storage::initialize(root_physical, allocator);
     #[cfg(target_arch = "x86_64")]
     let user_image = boot_files::load_init(info);
     #[cfg(target_arch = "x86_64")]
@@ -158,8 +161,11 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     let graphics_bytes = graphics::back_buffer_bytes();
     serial_write(" graphics_buffer=0x");
     serial_hex(graphics_bytes);
+    let storage_bytes = storage::owned_bytes();
+    serial_write(" storage_dma=0x");
+    serial_hex(storage_bytes);
     serial_write(" owned_total=0x");
-    serial_hex(kernel_bytes + stack_bytes + active_tables + graphics_bytes);
+    serial_hex(kernel_bytes + stack_bytes + active_tables + graphics_bytes + storage_bytes);
     serial_write(" allocator_live=0x");
     serial_hex(allocator.allocated_bytes());
     serial_write(" reclaimed=0x");
@@ -261,8 +267,17 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     let mut reported_ticks = timer::ticks();
     loop {
         match input::wait_event() {
-            Ok(Some(event @ input::Event::Key(_))) => shell.handle(event, root_physical),
+            Ok(Some(event @ input::Event::Key(_))) => {
+                shell.handle(event, root_physical);
+                gui::redraw();
+            }
             Ok(Some(input::Event::Pointer(event))) => {
+                match gui::handle(event) {
+                    gui::Action::Help => shell.show_help(),
+                    gui::Action::Clear => shell.clear_from_ui(),
+                    gui::Action::None => {}
+                }
+                gui::redraw();
                 let _ = writeln!(
                     SerialWriter,
                     "AUNIVRA: POINTER dx={} dy={} buttons={}",
@@ -280,6 +295,7 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
                 input::Error::MouseData => "AUNIVRA: MOUSE_DATA_ERROR",
                 input::Error::KeyboardOverflow => "AUNIVRA: KEYBOARD_QUEUE_OVERFLOW",
                 input::Error::MouseOverflow => "AUNIVRA: MOUSE_QUEUE_OVERFLOW",
+                input::Error::NoDevice => "AUNIVRA: INPUT_UNAVAILABLE",
             }),
         }
         let ticks = timer::ticks();

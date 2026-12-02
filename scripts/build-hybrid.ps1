@@ -1,4 +1,4 @@
-param([switch]$TestException, [switch]$TestExceptionError, [switch]$TestDoubleFault, [switch]$TestUnexpectedIrq, [switch]$TestInput, [switch]$TestGraphics, [switch]$TestAllocator, [switch]$TestUserFault, [switch]$TestUserIsolation, [switch]$TestUserCodeWrite, [switch]$TestUserBadElf, [switch]$TestUserTruncated, [switch]$TestUserOversized, [switch]$TestUserFileMissing)
+param([switch]$TestException, [switch]$TestExceptionError, [switch]$TestDoubleFault, [switch]$TestUnexpectedIrq, [switch]$TestInput, [switch]$TestGraphics, [switch]$TestAllocator, [switch]$TestUserFault, [switch]$TestUserIsolation, [switch]$TestUserCodeWrite, [switch]$TestUserBadElf, [switch]$TestUserTruncated, [switch]$TestUserOversized, [switch]$TestUserFileMissing, [string]$UserElf)
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
@@ -9,6 +9,9 @@ if ($LASTEXITCODE -ne 0) { throw 'BIOS build failed.' }
 
 & (Join-Path $PSScriptRoot 'build.ps1') -TestException:$TestException -TestExceptionError:$TestExceptionError -TestInput:$TestInput -TestDoubleFault:$TestDoubleFault -TestUnexpectedIrq:$TestUnexpectedIrq -TestGraphics:$TestGraphics -TestAllocator:$TestAllocator
 if ($LASTEXITCODE -ne 0) { throw 'UEFI build failed.' }
+
+cargo rustc --release -p aunivra-user-shell --target x86_64-unknown-none -- -C relocation-model=static -C link-arg=-Tcrates/user-shell/linker.ld
+if ($LASTEXITCODE -ne 0) { throw 'User shell build failed.' }
 
 $image = Join-Path $repo 'build/aunivra-hybrid.img'
 if ($TestException) { $image = Join-Path $repo 'build/aunivra-hybrid-exception.img' }
@@ -25,15 +28,20 @@ if ($TestUserBadElf) { $image = Join-Path $repo 'build/aunivra-hybrid-user-bad-e
 if ($TestUserTruncated) { $image = Join-Path $repo 'build/aunivra-hybrid-user-truncated.img' }
 if ($TestUserOversized) { $image = Join-Path $repo 'build/aunivra-hybrid-user-oversized.img' }
 if ($TestUserFileMissing) { $image = Join-Path $repo 'build/aunivra-hybrid-user-missing.img' }
-$userArgs = @('--output', 'build/INIT.ELF')
-if ($TestUserFault) { $userArgs += '--fault' }
-if ($TestUserIsolation) { $userArgs += '--kernel-read' }
-if ($TestUserCodeWrite) { $userArgs += '--code-write' }
-if ($TestUserBadElf) { $userArgs += '--bad-magic' }
-if ($TestUserTruncated) { $userArgs += '--truncated' }
-if ($TestUserOversized) { $userArgs += '--oversized' }
-python scripts/make-user-elf.py @userArgs
-if ($LASTEXITCODE -ne 0) { throw 'User ELF generation failed.' }
+if ($UserElf) {
+    if (-not (Test-Path -LiteralPath $UserElf)) { throw "User ELF not found: $UserElf" }
+    Copy-Item -LiteralPath $UserElf -Destination 'build/INIT.ELF' -Force
+} else {
+    $userArgs = @('--output', 'build/INIT.ELF')
+    if ($TestUserFault) { $userArgs += '--fault' }
+    if ($TestUserIsolation) { $userArgs += '--kernel-read' }
+    if ($TestUserCodeWrite) { $userArgs += '--code-write' }
+    if ($TestUserBadElf) { $userArgs += '--bad-magic' }
+    if ($TestUserTruncated) { $userArgs += '--truncated' }
+    if ($TestUserOversized) { $userArgs += '--oversized' }
+    python scripts/make-user-elf.py @userArgs
+    if ($LASTEXITCODE -ne 0) { throw 'User ELF generation failed.' }
+}
 $userPackArgs = @('--user-elf', 'build/INIT.ELF')
 if ($TestUserFileMissing) { $userPackArgs = @('--omit-user') }
 python scripts/pack-hybrid.py `
@@ -42,6 +50,7 @@ python scripts/pack-hybrid.py `
     --kernel32 target/i686-aunivra/release/aunivra-kernel `
     --uefi-loader target/x86_64-unknown-uefi/release/aunivra-loader-uefi.efi `
     --kernel-elf target/x86_64-unknown-none/release/aunivra-kernel `
+    --extra-file SHELL.ELF=target/x86_64-unknown-none/release/aunivra-user-shell `
     @userPackArgs `
     --output $image
 if ($LASTEXITCODE -ne 0) { throw 'Hybrid disk image packing failed.' }

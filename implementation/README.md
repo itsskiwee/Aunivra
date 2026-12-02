@@ -243,21 +243,20 @@ Milestones 0–11 are complete for the scope recorded in [the milestone audit](m
 11. **Milestone 11: User processes and files — complete for the x86-64 QEMU
     BIOS/UEFI scope.** The kernel loads one validated `AUNIVRA/INIT.ELF`, runs
     it in an isolated ring-3 address space, handles bounded write and exit
-    syscalls, and reclaims its pages after exit or a user fault. BIOS reads the
-    FAT16 EFI partition through bounded primary-master ATA PIO; UEFI reads the
-    regular file through firmware before ExitBootServices and passes a bounded
-    copy in BootInfo. The ABI, ELF policy, limits and evidence are recorded in
+    syscalls, and reclaims its pages after exit or a user fault. x86-64 reads
+    FAT16/FAT32 through AHCI DMA when available, with primary-master ATA PIO
+    fallback; i686 uses ATA PIO. UEFI stages the regular launch file through
+    firmware before ExitBootServices and passes a bounded copy in BootInfo. The
+    ABI, ELF policy, limits and evidence are recorded in
     [`milestone-11-readiness.md`](milestone-11-readiness.md). i686 continues to
     boot the kernel without launching a user process.
-12. **Milestone 12: First graphical shell.** The ordered work list, existing
-    dependencies, suggested command set and owner decisions are in
+12. **Milestone 12: First graphical shell — in progress.** The kernel command
+    shell, movable graphical window, pointer-driven Help/Clear/minimize/restore
+    controls, app launch path, AHCI runtime reads, user input-event syscall and
+    a separately launchable x86-64 user shell with bounded filesystem syscalls
+    are implemented and QEMU-checked. One child-app launch/resume path is also
+    covered; recursive launches and physical-machine validation remain open; see
     [`milestone-12-graphical-shell.md`](milestone-12-graphical-shell.md).
-    - Run the shell as a user process and render through the framebuffer
-      graphics path.
-    - Support a pointer, keyboard focus, one movable window, and a small set of
-      controls backed by working input events.
-    - Start and exit one user application through the shell; retain serial
-      diagnostics for failures.
 13. **Later:**
     - USB keyboard and mouse, storage drivers beyond the boot device, and
       broader real-hardware testing across the supported era range.
@@ -389,7 +388,7 @@ Track every size on every milestone. Size growth must be deliberate and explaine
 
 - **Language:** Rust
 - **Toolchain:**
-  - Stable Rust, pinned in `rust-toolchain.toml`. Both milestone 1 targets ship prebuilt on stable.
+  - Stable Rust GNU host, pinned in `rust-toolchain`. Both milestone 1 targets ship prebuilt on stable.
   - Nightly is introduced only at milestone 3, for `build-std`.
 - **Rust build targets:**
   - `x86_64-unknown-uefi` (UEFI loader)
@@ -907,10 +906,11 @@ preemption, writable filesystems and multiple processes remain out of scope.
    serial memory accounting, and a console print path. QEMU coverage includes
    clipping, scrolling, all four supported software pixel layouts, BIOS VBE and
    UEFI GOP. The framebuffer write path contains no reads.
-7. **Boot-file path and ELF validation — implemented and verified.** BIOS uses
-   bounded ATA primary-master LBA28 PIO reads and a read-only FAT16 parser for
-   the MBR partition of type `0xEF`; UEFI opens the same regular 8.3 path
-   before ExitBootServices and supplies a bounded BootInfo copy. Both load only
+7. **Boot-file path and ELF validation — implemented and verified.** x86-64
+   uses bounded AHCI DMA when available, falling back to ATA primary-master
+   LBA28 PIO, with a read-only FAT16/FAT32 parser for the MBR partition of type
+   `0xEF`; i686 uses ATA PIO. UEFI opens the launch path before ExitBootServices
+   and supplies a bounded BootInfo copy. Both load only
    `AUNIVRA/INIT.ELF`, capped at 64 KiB. ELF64 ET_EXEC validation checks the
    class, endianness, machine, program-header bounds, load sizes, arithmetic,
    user address limits, alignment, overlap, permissions and executable entry.

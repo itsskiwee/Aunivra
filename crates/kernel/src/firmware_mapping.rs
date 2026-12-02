@@ -1,47 +1,34 @@
-use core::{arch::asm, ptr};
+use core::{
+    arch::asm,
+    ptr,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(target_arch = "x86_64")]
 const BASE: usize = 0xffff_ffff_8020_0000;
 #[cfg(target_arch = "x86")]
 const BASE: usize = 0xc140_0000;
 
+// Keep interrupt-controller MMIO outside the scratch slots used by the
+// allocator, ELF loader, and storage driver. These mappings survive Window::remove.
+const PERSISTENT_MMIO_BASE: usize = 32;
+const PERSISTENT_MMIO_SLOTS: usize = 16;
+
 #[repr(align(4096))]
 struct Table([usize; 4096 / size_of::<usize>()]);
 
 // This table lives in the kernel image, which the allocator already reserves.
 static mut TABLE: Table = Table([0; 4096 / size_of::<usize>()]);
+const ROOT_ALIAS_SLOT: usize = 15;
+static WINDOW_READY: AtomicBool = AtomicBool::new(false);
 
 pub struct Window {
-    directory_entry: *mut usize,
     address_mask: u64,
     no_execute: usize,
 }
 
 impl Window {
     pub fn install(root_physical: u64) -> Option<Self> {
-        let root = root_physical as *mut usize;
-        let table_address = (&raw const TABLE).addr();
-        // The boot CPU owns the page tables and their loader-allocated
-        // levels are still identity mapped. Resolve the kernel's table page
-        // through its actual mapping, including when ELF segments are split.
-        let directory_entry = unsafe {
-            let pde = directory_entry(root, table_address)?;
-            let pt = child(pde)?;
-            let pte = pt.add((table_address >> 12) & (4096 / size_of::<usize>() - 1));
-            let mapping = pte.read_volatile();
-            if mapping & 1 == 0 {
-                return None;
-            }
-            let table = mapping & PAGE_ADDRESS_MASK;
-            // The window follows the reserved kernel or framebuffer range.
-            let entry = directory_entry(root, BASE)?;
-            if table == 0 || entry.read_volatile() != 0 {
-                return None;
-            }
-            entry.write_volatile(table | 3);
-            entry
-        };
-
         #[cfg(target_arch = "x86")]
         let (address_mask, no_execute) = (u32::MAX as u64, 0);
         #[cfg(target_arch = "x86_64")]
@@ -61,8 +48,42 @@ impl Window {
             }
             ((1u64 << bits) - 1, usize::from(efer & (1 << 11) != 0) << 63)
         };
+
+        if WINDOW_READY.load(Ordering::Acquire) {
+            // User address spaces copy the kernel's complete upper half, which
+            // contains this mapping window and the kernel-root alias. Kernel
+            // syscalls can therefore use the window while CR3 names a user root.
+            return Some(Self {
+                address_mask,
+                no_execute,
+            });
+        }
+
+        let root = root_physical as *mut usize;
+        let table_address = (&raw const TABLE).addr();
+        // On the first call, the loader's identity map makes its page tables
+        // accessible. Set up the mapping window and preserve one slot as a
+        // supervisor-only alias for the kernel root before identity teardown.
+        unsafe {
+            let pde = directory_entry(root, table_address)?;
+            let pt = child(pde)?;
+            let pte = pt.add((table_address >> 12) & (4096 / size_of::<usize>() - 1));
+            let mapping = pte.read_volatile();
+            if mapping & 1 == 0 {
+                return None;
+            }
+            let table = mapping & PAGE_ADDRESS_MASK;
+            let entry = directory_entry(root, BASE)?;
+            let existing = entry.read_volatile();
+            if existing == 0 {
+                entry.write_volatile(table | 3);
+            } else if existing & PAGE_ADDRESS_MASK != table || existing & 1 == 0 {
+                return None;
+            }
+            Self::write_entry(ROOT_ALIAS_SLOT, root_physical as usize | 3);
+        }
+        WINDOW_READY.store(true, Ordering::Release);
         Some(Self {
-            directory_entry,
             address_mask,
             no_execute,
         })
@@ -84,8 +105,17 @@ impl Window {
     }
 
     pub fn remove(self) {
-        // Identity teardown reloads CR3 before interrupts are enabled.
-        unsafe { self.directory_entry.write_volatile(0) };
+        // Keep the page-table window and its root alias for later foreground
+        // user-process setup. Keep interrupt-controller mappings stable while
+        // removing temporary RAM and device mappings.
+        for slot in 0..4096 / size_of::<usize>() {
+            if slot != ROOT_ALIAS_SLOT
+                && !(PERSISTENT_MMIO_BASE + 1..=PERSISTENT_MMIO_BASE + PERSISTENT_MMIO_SLOTS)
+                    .contains(&slot)
+            {
+                Self::write_entry(slot, 0);
+            }
+        }
     }
 
     pub fn clear_firmware_page(&mut self) {
@@ -93,11 +123,19 @@ impl Window {
     }
 
     pub fn clear_mmio(&mut self, slots: usize) {
-        for slot in 1..=slots {
+        for slot in PERSISTENT_MMIO_BASE + 1..=PERSISTENT_MMIO_BASE + slots {
             Self::write_entry(slot, 0);
         }
     }
 
+    pub fn map_persistent_mmio(&mut self, slot: usize, physical: u64) -> Option<usize> {
+        if slot >= PERSISTENT_MMIO_SLOTS {
+            return None;
+        }
+        self.map(PERSISTENT_MMIO_BASE + slot + 1, physical, 0x1b)
+    }
+
+    #[cfg(target_arch = "x86_64")]
     pub fn map_mmio(&mut self, slot: usize, physical: u64) -> Option<usize> {
         if physical == 0 {
             return None;
@@ -112,7 +150,7 @@ impl Window {
     }
 
     fn map(&mut self, slot: usize, physical: u64, flags: usize) -> Option<usize> {
-        if physical & (!self.address_mask | 0xfff) != 0 {
+        if slot == ROOT_ALIAS_SLOT || physical & (!self.address_mask | 0xfff) != 0 {
             return None;
         }
         Self::write_entry(slot, physical as usize | flags | self.no_execute);

@@ -5,6 +5,29 @@
 pub const BOOT_INFO_MAGIC: [u8; 8] = *b"AUNIVRA\0";
 pub const BOOT_INFO_VERSION: u32 = 2;
 
+pub const INPUT_EVENT_KEY: u32 = 1;
+pub const INPUT_EVENT_POINTER: u32 = 2;
+pub const INPUT_KEY_PRESSED: u32 = 1 << 0;
+pub const INPUT_KEY_EXTENDED: u32 = 1 << 1;
+pub const INPUT_KEY_SHIFT: u32 = 1 << 2;
+pub const INPUT_KEY_CONTROL: u32 = 1 << 3;
+pub const INPUT_KEY_ALT: u32 = 1 << 4;
+
+/// Fixed-width event record returned by user syscall 2 (`poll_event`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct InputEvent {
+    pub kind: u32,
+    pub flags: u32,
+    pub code: u32,
+    pub character: u32,
+    pub dx: i32,
+    pub dy: i32,
+    pub buttons: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<InputEvent>() == 28);
+
 /// Framebuffer pixel layouts understood by the kernel console.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

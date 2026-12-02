@@ -7,6 +7,10 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
+if (-not $OvmfCode) {
+    $candidate = 'C:\msys64\ucrt64\share\qemu\edk2-x86_64-code.fd'
+    if (Test-Path -LiteralPath $candidate) { $OvmfCode = $candidate }
+}
 $qemu = Get-Command qemu-system-x86_64.exe -ErrorAction SilentlyContinue
 if (-not $qemu) {
     $candidate = 'C:\msys64\ucrt64\bin\qemu-system-x86_64.exe'

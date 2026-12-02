@@ -5,7 +5,11 @@ pub struct KeyEvent {
     pub scan_code: u8,
     pub extended: bool,
     pub pressed: bool,
+    #[allow(dead_code)] // Exposed by the assembly-backed user input syscall.
+    pub shift: bool,
     pub control: bool,
+    #[allow(dead_code)] // Exposed by the assembly-backed user input syscall.
+    pub alt: bool,
     pub character: Option<u8>,
 }
 
@@ -16,6 +20,8 @@ pub struct Decoder {
     right_shift: bool,
     left_control: bool,
     right_control: bool,
+    left_alt: bool,
+    right_alt: bool,
     caps_lock: bool,
     caps_down: bool,
 }
@@ -29,6 +35,8 @@ impl Decoder {
             right_shift: false,
             left_control: false,
             right_control: false,
+            left_alt: false,
+            right_alt: false,
             caps_lock: false,
             caps_down: false,
         }
@@ -79,13 +87,17 @@ impl Decoder {
             }
             (false, 0x1d) => self.left_control = !released,
             (true, 0x1d) => self.right_control = !released,
+            (false, 0x38) => self.left_alt = !released,
+            (true, 0x38) => self.right_alt = !released,
             _ => {}
         }
         Some(KeyEvent {
             scan_code: code,
             extended,
             pressed: !released,
+            shift: self.left_shift || self.right_shift,
             control: self.left_control || self.right_control,
+            alt: self.left_alt || self.right_alt,
             character: (!released && !extended)
                 .then(|| ascii_character(code, self.left_shift || self.right_shift, self.caps_lock))
                 .flatten(),

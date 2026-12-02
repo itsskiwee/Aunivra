@@ -239,6 +239,39 @@ pub fn clear_console() {
     with_console(|console| console.clear());
 }
 
+/// Redraw the text grid from RAM, replacing any temporary graphical overlay.
+pub fn redraw_console() {
+    with_console(|console| console.redraw());
+}
+
+/// Return the active framebuffer dimensions, or `(0, 0)` before initialization.
+pub fn dimensions() -> (usize, usize) {
+    // SAFETY: initialization precedes all shell and UI calls.
+    unsafe {
+        (*ptr::addr_of!(CONSOLE))
+            .as_ref()
+            .map_or((0, 0), |console| {
+                (console.screen.width, console.screen.height)
+            })
+    }
+}
+
+/// Draw short ASCII text at a pixel position without changing terminal state.
+pub fn draw_text_at(x: usize, y: usize, text: &str) {
+    with_console(|console| {
+        let first_column = x / GLYPH_WIDTH;
+        let row = y / GLYPH_HEIGHT;
+        for (column, byte) in (first_column..).zip(text.bytes()) {
+            if column >= console.columns || row >= console.rows {
+                break;
+            }
+            console
+                .screen
+                .draw_glyph(column, row, if byte.is_ascii() { byte } else { b'?' });
+        }
+    });
+}
+
 /// RGB color used by the pixel, rectangle, and bitmap drawing operations.
 #[derive(Clone, Copy)]
 pub struct Color(pub u8, pub u8, pub u8);
@@ -569,6 +602,19 @@ impl Console {
         }
         self.column = 0;
         self.row = 0;
+        self.screen.present();
+    }
+
+    fn redraw(&mut self) {
+        self.screen
+            .fill_rect(0, 0, self.screen.width, self.screen.height, BACKGROUND);
+        for row in 0..self.rows {
+            for column in 0..self.columns {
+                let byte = self.text()[row][column];
+                self.screen
+                    .draw_glyph(column, row, if byte == 0 { b' ' } else { byte });
+            }
+        }
         self.screen.present();
     }
 }

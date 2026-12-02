@@ -72,7 +72,7 @@ fn configure(window: &mut Window, madt: &Madt) -> Option<Apic> {
     if msr & 0xc00 != 0x800 || msr & 0x000f_ffff_ffff_f000 != madt.local_apic {
         return None;
     }
-    let local = window.map_mmio(0, madt.local_apic)?;
+    let local = window.map_persistent_mmio(0, madt.local_apic)?;
     let mut io_apics = [IoApic::default(); MAX_IO_APICS];
     for (index, entry) in madt.io_apics[..madt.io_count].iter().enumerate() {
         if entry.physical == madt.local_apic
@@ -83,7 +83,7 @@ fn configure(window: &mut Window, madt: &Madt) -> Option<Apic> {
             return None;
         }
         let mut io = IoApic {
-            base: window.map_mmio(index + 1, entry.physical)?,
+            base: window.map_persistent_mmio(index + 1, entry.physical)?,
             first: entry.first_gsi,
             end: entry.first_gsi,
         };
