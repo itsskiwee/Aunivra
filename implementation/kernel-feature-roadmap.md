@@ -279,25 +279,80 @@ profile remains within 32 KiB from firmware handoff through normal use.
 - If the core plus a requested network/audio device cannot fit, retain the
   core target and publish a larger-memory profile for that feature.
 
-## Immediate next work
+## Next implementation milestones
 
-1. Resolve the 32 KiB PC firmware boot blocker on the exact ancient machine.
-2. Rebuild all profiles and measure code, static state, stack and loader peak.
-   The old 1,471-byte measurement predates the current drivers.
-3. Validate exception, timer, ATA and NE2000 behavior on the named target or
-   equivalent firmware/device emulators.
-4. Add bounded network protocols above the raw Ethernet driver, beginning with
-   ARP and IPv4/ICMP; retain fixed connection and packet limits.
-5. Keep ATA PIO, NE2000 and audio as compile-time features until their combined
-   image and complete RAM costs are measured on the actual target.
+Keep the standard kernel text-first and single-core. Keep the tiny image
+separate with a 32 KiB total physical RAM acceptance target. Make graphics
+and optional drivers compile-time choices. For each supported build, record
+image size, peak boot RAM, and steady-state RAM. Include firmware and loader
+usage in the tiny target budget.
 
-The first hardware implementations assume a legacy primary ATA master
-(`0x1f0` I/O base) and an ISA NE2000-compatible card (`0x300` base). Storage is
-read-only LBA28. The NIC is polled, uses its onboard receive ring, transmits and
-receives raw Ethernet frames, and does not yet implement ARP, IPv4, DHCP, UDP or
-TCP. These assumptions need confirmation against the physical machine.
+### 1. Restore and measure the tiny build
 
-The current build is blocked at linking on this Windows host: Application
-Control rejects `rust-lld`, while the available MSYS2 MinGW linker targets
-PE/COFF and cannot link the ELF kernel. Rust compilation reached the linker,
-but no new kernel image, size measurement or boot claim is available.
+- Resolve the unresolved `memcmp` reference in the default and optional-driver
+  builds. Check the memory routine configuration used by the regular i686 build.
+- Report loaded sections, BSS, stack reservation, and loader scratch. Build the
+  default image and the combination with ATA PIO, NE2000, and PC speaker enabled.
+- Pick the physical machine and firmware that define the 32 KiB boot contract.
+  Record a larger-RAM emulator smoke test separately from measured 32 KiB boot.
+
+**Acceptance:** both configurations link and have size reports. The 32 KiB
+profile is accepted when the selected target reaches a prompt within its measured
+total memory budget.
+
+### 2. Boot the standard kernel without graphics
+
+- Add an interactive serial console and route diagnostics through it from early
+  boot. Keep VGA text as an optional backend for supported legacy machines.
+- Make the framebuffer and its 3 MiB back buffer a build option. Verify the
+  existing GUI initializes in the graphics-enabled configuration.
+
+**Acceptance:** BIOS x86-64, BIOS i686, and UEFI x86-64 boot to a usable prompt
+with graphics disabled. Verify command input, a read-only file operation, fault
+output, and memory accounting. Run the existing GUI and shell tests with graphics
+enabled.
+
+### 3. Add blocking input and timer waits
+
+- Define syscall results for input, timeout, cancellation, and no device.
+  Preserve the existing polling ABI. Use the existing timer and input queue to
+  support waiting in the foreground process before introducing scheduling.
+- Check for queued events and enter idle without losing an interrupt between
+  the check and sleep. Have the user shell report unavailable input once and
+  return control.
+
+**Acceptance:** an idle shell stops polling. Input, timer expiry, cancellation,
+and missing-device behavior each have a regression check.
+
+### 4. Add a bounded read-only block-device interface
+
+- Use one interface for ATA PIO and AHCI. Define capacity, logical sector size,
+  supported transfer sizes, and errors for missing devices, timeouts, and I/O
+  failures. Keep filesystem parsing above the device interface.
+- Define recovery after a failed command and check that the next request either
+  succeeds or receives a clear device-unavailable result.
+
+**Acceptance:** FAT16/FAT32 reads work on the applicable backends. Test
+out-of-range requests, missing media, and recovery or clean failure after errors.
+
+### 5. Generalize process lifecycle
+
+- Replace the single nested child slot with a bounded process table and explicit
+  runnable, blocked, and exited states. Return child status through a wait
+  operation. Define ownership of address spaces, stacks, and input focus.
+- Start with cooperative scheduling on one CPU. Add timer preemption when
+  concurrent CPU-bound applications are part of the target use case.
+
+**Acceptance:** a parent can wait for exit, a blocked process can wake, and
+repeated exit, fault, and cancellation return memory usage to baseline.
+
+## First implementation batch
+
+Implement milestones 1 and 2. Add a repeatable regression command for the two
+tiny build configurations, the three standard boot configurations, and the
+graphics-enabled shell. Use measured image and RAM deltas when deciding which
+features ship by default.
+
+Select later drivers using the first physical targets. USB HID is a priority
+where PS/2 input is unavailable, and NVMe is a priority where the system disk
+requires it. Plan writable storage once an application needs persistence.
