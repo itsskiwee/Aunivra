@@ -1,6 +1,12 @@
 #![no_std]
 #![no_main]
 
+// Track linker input changes without a host build executable.
+#[cfg(target_arch = "x86")]
+const _: &str = include_str!("../linker32.ld");
+#[cfg(target_arch = "x86_64")]
+const _: &str = include_str!("../linker.ld");
+
 use aunivra_boot_protocol::{BootInfo, MemoryRegion, MemoryType};
 use aunivra_x86_io::{serial_byte, serial_init};
 use core::{fmt::Write, panic::PanicInfo};
@@ -10,7 +16,6 @@ mod boot_files;
 mod emergency_stack;
 mod firmware_mapping;
 pub mod graphics;
-mod gui;
 mod idt;
 mod input;
 mod interrupt_controller;
@@ -269,15 +274,8 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
         match input::wait_event() {
             Ok(Some(event @ input::Event::Key(_))) => {
                 shell.handle(event, root_physical);
-                gui::redraw();
             }
             Ok(Some(input::Event::Pointer(event))) => {
-                match gui::handle(event) {
-                    gui::Action::Help => shell.show_help(),
-                    gui::Action::Clear => shell.clear_from_ui(),
-                    gui::Action::None => {}
-                }
-                gui::redraw();
                 let _ = writeln!(
                     SerialWriter,
                     "AUNIVRA: POINTER dx={} dy={} buttons={}",

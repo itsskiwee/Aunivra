@@ -1,80 +1,86 @@
 # Aunivra
 
-A small x86 operating system written in Rust, dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE). The implementation plan and boot contract are in [implementation/README.md](implementation/README.md).
+A text-only i686 kernel in Rust and x86 assembly for **128 KiB of total guest RAM**. The expanded build runs as many isolated applications as usable RAM allows with preemptive multitasking. Programs can use the keyboard, terminal, clock, files and up to 32 KiB of writable data. The kernel has no GUI or kernel heap.
 
-For the fresh-checkout setup list and audited feature gaps, see the [development checklist](implementation/development-checklist.md).
+## Try it on Windows
 
-For the proposed 32 KiB ancient-hardware target and low-memory build phases, see the [low-memory implementation plan](implementation/32k-ancient-hardware-plan.md).
-
-For the staged core, storage, networking, audio, process, platform, and release roadmap, see the [kernel feature roadmap](implementation/kernel-feature-roadmap.md).
-
-## Current stage
-
-Milestones 0–11 are complete within their documented QEMU scope. Milestone 12 is in progress: a no-std x86-64 user shell can be launched from the kernel shell, reads the boot volume through bounded syscalls, receives keyboard focus, and returns to the kernel shell on `exit`. The shared graphical window remains active. Child-app launch/resume and physical-machine testing remain open. See the [development checklist](implementation/development-checklist.md), [milestone audit](implementation/milestone-audit.md) and [graphical-shell plan](implementation/milestone-12-graphical-shell.md).
-
-The current 15 MiB raw MBR disk image boots through BIOS or UEFI. BIOS selects x86-64 or i686 using CPUID; UEFI loads the fallback EFI application from the FAT16 EFI System Partition. The bounded read-only kernel filesystem reader handles FAT16 and FAT32. x86-64 uses AHCI DMA when available, with primary-master ATA LBA28 PIO as a fallback. The kernel routes the PIT timer and PS/2 input through the Local APIC and IOAPIC discovered via ACPI, with an 8259 PIC fallback. Keyboard events use IRQ1 and mouse events use IRQ12. A 15-event FIFO delivers key presses, releases, relative pointer movement and button state to the main loop. The CPU sleeps when the queue is empty.
-
-The console renders through a 1024×768, 32-bit RAM back buffer allocated from tracked physical pages. It clips pixel, rectangle, and monochrome bitmap operations to the surface, then copies only the dirty bounding rectangle to the framebuffer. It supports the four 24-bit and 32-bit RGB/BGR layouts and redraws changed cells when scrolling. VGA text fallback, 16-bit pixel formats, and write combining remain future work.
-
-## Memory so far
-
-The 3 MiB graphics buffer uses 768 allocator-owned pages; its page-table pages are included in the live page-table total. `GRAPHICS_MEMORY` and `MEMORY_AFTER_TEARDOWN` report the buffer, live allocation, and total kernel-owned memory. QEMU verification covers BIOS x86-64, BIOS i686, and UEFI at their selected 24-bit and 32-bit modes.
-
-The physical page allocator tracks live allocations and rejects double frees. Its QEMU fixtures cover range validation, exhaustion, fragmentation, reclamation, and i686 address limits. Kernel-owned memory measures about 3.2 MiB on BIOS x86-64, BIOS i686, and UEFI. UEFI testing used 64 MiB because this OVMF setup produced no kernel serial output at 32 MiB; its roughly 44 MiB of boot-services memory was reclaimed after handoff and is reported separately. Physical-machine testing remains open. See [the audit](implementation/milestone-audit.md) for details.
-
-## Build
-
-Requirements and first-run setup are in the [Windows setup notes](implementation/milestone-audit.md#windows-setup). The repo pins the GNU-host Rust toolchain, plus a dated nightly for the custom i686 target. Python 3 runs the image builders and regression fixtures. QEMU and OVMF are needed for BIOS/UEFI emulation.
+From the repository root in PowerShell, with the [toolchains below](#setup) installed, run
 
 ```powershell
 .\scripts\build.ps1
+.\scripts\run-tiny.ps1 -Expanded
 ```
 
-The script builds both release artifacts and prints their sizes. To boot the current UEFI application, set `AUNIVRA_OVMF_CODE` to an OVMF code firmware image, then run:
+At the `>` prompt, try
+
+```text
+help
+mem
+disk
+ls
+run hello.elf Blue Moon
+run verify.elf
+run note.elf data/work.txt
+```
+
+Type a line and press **Enter** to save. Open the same file again to see its current contents and replace them. An empty line saves an empty file. **Ctrl+C** cancels input or stops a running application. Try `cat data/work.txt`, `ls data` and `reboot`. The file survives a restart and a rebuild. Press **Ctrl+A**, then **X** to quit QEMU.
+
+The runner creates `local/aunivra-data.img` on first use. This is a separate 128 KiB disk file. Back it up while QEMU is stopped. Use `-TemporaryData` to discard changes made in a session. The boot disk stays read-only to the kernel. The data disk supports 12 files of up to 4,096 bytes each.
+
+To start writing your OS, see the [application guide and syscall reference](implementation/application-abi.md). Drop a Rust file into `crates/tiny-abi/src/bin/` and rebuild. An optional `init` feature launches your own `init.elf` at boot.
+
+## Try multitasking
+
+Run `run desk.elf` at the guest prompt. This userspace manager opens three live text editors for `data/1.txt`, `data/2.txt` and `data/3.txt`. Type a draft in each and use **Tab** to switch without saving. **Enter** saves and closes the focused editor. **Esc** discards that draft, **Ctrl+N** opens another editor, reusing vacancies first and **Ctrl+C** exits the group. Closing the final editor returns to the shell. The overview shows a short preview on each switch. Only the focused editor gets keystrokes.
+
+The [manager](crates/tiny-abi/src/bin/desk.rs) handles presentation and focus. The scheduler keeps each task's registers, address space and wait state independent. A graphical compositor, mouse routing and pixel surfaces are outside this text build.
+
+Use `.\scripts\run-tiny.ps1 -Expanded -MemorySize 256K` to give programs more RAM. The same ROM ran 5 editors at 128 KiB, 16 at 256 KiB and 131 at 2 MiB, plus the manager in each case. The disk still holds 12 files. Use `mem` to see total application pages.
+
+## Footprint at 128 KiB
+
+| Profile | Kernel with zero fill | Boot RAM reserved | Maximum RAM reserved | Highest address used in RAM |
+| --- | ---: | ---: | ---: | ---: |
+| Core | 3,544 B | 6 KiB | 6 KiB | `0x7dff` |
+| Programs and storage | 18,124 B | 20.5 KiB | 112.5 KiB | `0x1ffff` |
+| Expanded | 22,746 B | 25 KiB | 117 KiB | `0x1ffff` |
+
+The totals include sector padding, a 2 KiB kernel stack and the 512-byte loader with its descriptor table. The expanded maximum includes page tables and the entire shared pool of application pages. The [physical memory map](implementation/kernel-feature-roadmap.md) scales with detected RAM. All profiles default to 128 KiB. The core also boots with 32 KiB. Use `mem` to inspect the running build and its observed stack use.
+
+The **core** provides COM1, PS/2, timer interrupts, idle, fault reporting, reboot and a command prompt. Omit `-Expanded` to run it. The **expanded** build adds IDE storage, ring-3 programs, a PC speaker and opt-in ISA NE2000 echo services. No networking starts until `net`.
+
+## Setup
+
+Install rustup, Python 3.10+ and QEMU with `qemu-system-i386.exe` on PATH or under `C:\msys64\ucrt64\bin`. Then install the pinned toolchains.
 
 ```powershell
-.\scripts\run-uefi.ps1
+rustup toolchain install 1.99.0-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-none
+rustup toolchain install nightly-2026-11-17-x86_64-pc-windows-gnu --profile minimal --component rust-src
 ```
 
-Expected serial markers include `AUNIVRA: LOADER_START`, `AUNIVRA: GOP_READY`, `AUNIVRA: KERNEL_FILE_OK`, `AUNIVRA: EXIT_BOOT_SERVICES`, `AUNIVRA: KERNEL_ENTRY`, `AUNIVRA: BOOT_INFO_OK`, `AUNIVRA: FRAMEBUFFER_READY`, `AUNIVRA: IDENTITY_MAP_REMOVED`, `AUNIVRA: KEYBOARD_READY`, and `AUNIVRA: GUI_READY`. The kernel reports availability for each PS/2 device and continues booting if either is absent. Mouse events appear on serial as `AUNIVRA: POINTER dx=-7 dy=-4 buttons=1`. Keyboard data errors and queue overflow have separate diagnostics, and input resumes after either condition.
-
-After device initialization, x86-64 BIOS and UEFI builds load `AUNIVRA/INIT.ELF` from the boot volume and run the sample user process. It prints `AUNIVRA: USER_HELLO` through syscall `0x80`, exits, and reports `AUNIVRA: USER_MEMORY_RECLAIMED`. x86-64 can use the discovered AHCI controller or primary-master ATA PIO; i686 uses primary-master ATA PIO and does not start a user process.
-
-At the kernel prompt, run `run aunivra/shell.elf` to start the separate user-mode shell. It supports `help`, `pwd`, `ls`, `cd`, `cat`, `run`, `echo`, `clear`, `version` and `exit`. `run <program>` returns to the user shell after the child exits, faults or receives Ctrl+C; `exit` returns to the kernel prompt. The hybrid image builder compiles and packages `AUNIVRA/SHELL.ELF`.
-
-To exercise the kernel panic path, run `.\scripts\build.ps1 -TestPanic` and then `.\scripts\run-uefi.ps1 -Headless`. The QEMU command includes `isa-debug-exit`; the panic message is written to COM1 before exit.
-
-## BIOS boot
-
-Build and boot the current BIOS disk image in a visible SeaBIOS VM:
+## Build and verify
 
 ```powershell
-.\scripts\build-bios.ps1
-.\scripts\run-bios.ps1
+.\scripts\build.ps1
+python scripts/check-tiny.py
+python scripts/check-apps.py
 ```
 
-The VM writes serial output to `build/bios-serial.log`. A headless run is available with `.\scripts\run-bios.ps1 -Headless`.
+Use `python scripts/check-apps.py --cycles 1000` for repeated saves, faults, launches and reboots. Use `--hours 24` for 24 hours of accelerated guest time. The tests use temporary disk images. With Windows Hypervisor Platform and `qemu-system-x86_64.exe` available, add `-Whpx` to the expanded runner or `--whpx` to the application tests to exercise the host CPU with virtual devices. On 64-bit x86 Windows, `python scripts/check-whp.py` boots the release ROMs directly through Windows Hypervisor Platform without QEMU. That check simulates COM1, IDE and timer events in the test process.
 
-The BIOS runner defaults to the 64-bit `max` CPU model. To exercise CPUID selection and the i686 kernel on a Pentium II model, run `.\scripts\run-bios.ps1 -Cpu pentium2`.
-BIOS diagnostics use stable `B001`–`B007` runtime codes; the image packer uses `B100` for input I/O and `B101` for invalid image layout.
+Each build produces a pair of 64 KiB files in `build/`. The `.rom` starts at the CPU reset vector and uses a serial terminal. The `.img` supplies the IDE volume and can also boot via BIOS extended disk reads and VGA text mode. The 128 KiB result uses the QEMU reset ROM. The separate SeaBIOS test uses 1 MiB. Physical PC bring-up remains unverified. **Do not flash the QEMU ROM onto a motherboard.** It assumes initialized RAM and working device decoding.
 
-## Hybrid BIOS/UEFI disk
-
-Build one disk image and boot it through either firmware path:
+For a smaller build with just applications and storage, or to add a file to the read-only volume, run
 
 ```powershell
-.\scripts\build-hybrid.ps1
-.\scripts\run-hybrid.ps1 -Firmware bios -MemoryMb 32
-.\scripts\run-hybrid.ps1 -Firmware bios -Cpu pentium2 -MemoryMb 32
-.\scripts\run-hybrid.ps1 -Firmware uefi -OvmfCode $env:AUNIVRA_OVMF_CODE
+.\scripts\build-tiny.ps1 -Features programs -Files LICENSE-MIT
+.\scripts\run-tiny.ps1 -Expanded
 ```
 
-The UEFI path loads from the FAT16 EFI System Partition. The image targets disk and USB boot; it is not an optical El Torito ISO.
+Feature builds write the expanded pair. Use `.\scripts\build-tiny.ps1` for just the core and `.\scripts\build.ps1` to restore both standard images.
 
-The interactive shell and user input ABI checks run against QEMU. Build the standard image before checking the shell; the input-syscall check restores it when complete.
+## Larger systems
 
-```powershell
-.\scripts\build-hybrid.ps1
-python scripts/check-shell.py
-python scripts/check-input-syscall.py
-```
+The earlier BIOS and UEFI implementations remain separate. They render terminal text using a framebuffer and require MiB of RAM. Use `.\scripts\build-hybrid.ps1` for the combined disk, `.\scripts\build-bios.ps1` for BIOS or `.\scripts\build.ps1 -Full` for the x86-64 kernel and UEFI loader. The [earlier design record](implementation/README.md) covers those architectures.
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

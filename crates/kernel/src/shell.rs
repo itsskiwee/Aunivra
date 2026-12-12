@@ -31,17 +31,6 @@ impl Shell {
         self.prompt();
     }
 
-    pub fn show_help(&self) {
-        graphics::print(format_args!("\n"));
-        print_help(None);
-        self.prompt();
-    }
-
-    pub fn clear_from_ui(&self) {
-        graphics::clear_console();
-        self.prompt();
-    }
-
     pub fn handle(&mut self, event: input::Event, kernel_root: u64) {
         let input::Event::Key(event) = event else {
             return;

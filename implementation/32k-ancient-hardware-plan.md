@@ -1,5 +1,7 @@
 # Aunivra 32 KiB Ancient-Hardware Plan
 
+> Historical plan. The current RAM target is 128 KiB. The reset ROM now also boots the core in 32 KiB under QEMU. See the [current build instructions](../README.md) and [memory map](kernel-feature-roadmap.md).
+
 Status: implementation in progress. The tiny BIOS path is a separate profile;
 this plan does not replace the existing larger-memory runtime target.
 

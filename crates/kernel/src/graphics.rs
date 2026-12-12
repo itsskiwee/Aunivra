@@ -239,44 +239,13 @@ pub fn clear_console() {
     with_console(|console| console.clear());
 }
 
-/// Redraw the text grid from RAM, replacing any temporary graphical overlay.
-pub fn redraw_console() {
-    with_console(|console| console.redraw());
-}
-
-/// Return the active framebuffer dimensions, or `(0, 0)` before initialization.
-pub fn dimensions() -> (usize, usize) {
-    // SAFETY: initialization precedes all shell and UI calls.
-    unsafe {
-        (*ptr::addr_of!(CONSOLE))
-            .as_ref()
-            .map_or((0, 0), |console| {
-                (console.screen.width, console.screen.height)
-            })
-    }
-}
-
-/// Draw short ASCII text at a pixel position without changing terminal state.
-pub fn draw_text_at(x: usize, y: usize, text: &str) {
-    with_console(|console| {
-        let first_column = x / GLYPH_WIDTH;
-        let row = y / GLYPH_HEIGHT;
-        for (column, byte) in (first_column..).zip(text.bytes()) {
-            if column >= console.columns || row >= console.rows {
-                break;
-            }
-            console
-                .screen
-                .draw_glyph(column, row, if byte.is_ascii() { byte } else { b'?' });
-        }
-    });
-}
-
 /// RGB color used by the pixel, rectangle, and bitmap drawing operations.
 #[derive(Clone, Copy)]
+#[cfg(feature = "test-graphics")]
 pub struct Color(pub u8, pub u8, pub u8);
 
 /// Draw one pixel into the RAM back buffer and present its dirty rectangle.
+#[cfg(feature = "test-graphics")]
 pub fn put_pixel(x: usize, y: usize, color: Color) {
     with_console(|console| {
         console
@@ -288,6 +257,7 @@ pub fn put_pixel(x: usize, y: usize, color: Color) {
 
 /// Fill a clipped rectangle, then copy only the changed bounding rectangle
 /// from the back buffer to the framebuffer.
+#[cfg(feature = "test-graphics")]
 pub fn fill_rect(x: usize, y: usize, width: usize, height: usize, color: Color) {
     with_console(|console| {
         console
@@ -300,6 +270,7 @@ pub fn fill_rect(x: usize, y: usize, width: usize, height: usize, color: Color) 
 /// Draw a row-major, most-significant-bit-first monochrome bitmap. Each row
 /// occupies `ceil(width / 8)` bytes; source pixels beyond the screen are
 /// clipped and never affect the framebuffer outside its bounds.
+#[cfg(feature = "test-graphics")]
 pub fn draw_bitmap(
     x: usize,
     y: usize,
@@ -602,19 +573,6 @@ impl Console {
         }
         self.column = 0;
         self.row = 0;
-        self.screen.present();
-    }
-
-    fn redraw(&mut self) {
-        self.screen
-            .fill_rect(0, 0, self.screen.width, self.screen.height, BACKGROUND);
-        for row in 0..self.rows {
-            for column in 0..self.columns {
-                let byte = self.text()[row][column];
-                self.screen
-                    .draw_glyph(column, row, if byte == 0 { b' ' } else { byte });
-            }
-        }
         self.screen.present();
     }
 }

@@ -1,358 +1,70 @@
-# Aunivra Bare-Bones Kernel Feature Roadmap
-
-Status: implementation in progress. This document tracks the order and
-acceptance gates for kernel services and optional device features. It does not
-claim that all features fit in the 32 KiB profile.
-
-## Goal and scope
-
-Build a dependable x86 kernel for the oldest intended machine, with every byte
-accounted for. Keep a minimal bootable profile and add services only when their
-hardware, code size, peak memory and runtime memory costs are known.
-
-The 32 KiB physical-RAM limit is a hard requirement for the tiny profile. The
-profile uses a legacy boot path and the oldest CPU supported by the selected
-machine. UEFI, x86-64, a graphical framebuffer, multiple processes, networking
-and audio are optional features. They must be compile-time disabled in the tiny
-profile unless measured builds prove they fit together.
-
-The repository's existing vision names P6/i686-era BIOS as its earliest PC
-target, while the user requires 32 KiB total RAM. A first tiny image was built
-with a 1,471-byte loadable kernel and 2 KiB reserved stack; it reaches the shell
-in QEMU at 1 MiB. QEMU's standard PC firmware does not reach the boot sector at
-32 KiB. The exact machine/firmware path is therefore the first implementation
-gate. See the [32 KiB target plan](32k-ancient-hardware-plan.md).
-
-## What a minimal kernel actually needs
-
-Not every useful kernel needs networking, audio, a filesystem, a scheduler, or
-graphics. Those are product features with hardware and memory costs. The base
-kernel needs a boot contract, a safe CPU entry path, explicit memory ownership,
-a way to report faults, and at least one way to receive diagnostics. Other
-services become requirements only when Aunivra's target use case needs them.
-
-| Area | Tiny-core requirement | Optional extension |
-|---|---|---|
-| Boot and CPU setup | Enter one supported CPU mode and establish a known stack | Additional BIOS/UEFI loaders and CPU generations |
-| Memory | Know reserved/usable regions and stay within fixed bounds | Paging, heap, virtual memory, demand paging |
-| Fault handling | Report or halt predictably on fatal faults | Recovery, process isolation, debug monitor |
-| Diagnostics | Serial or text output | Framebuffer console and graphical shell |
-| Input | One target keyboard path if interactive use is required | Mouse, USB HID, hot-plug |
-| Time and interrupts | Polling is acceptable for the smallest build; add one clock source if needed | Preemption, APIC/IOAPIC, high-resolution timers |
-| Storage/files | Not required for a ROM-only monitor | One block device, read-only filesystem, then writes |
-| Scheduler/processes | One foreground kernel task | Cooperative tasks, then isolated user processes |
-| Networking | Not required for local boot and shell | One NIC and bounded protocol subset |
-| Audio | Not required for a text kernel | PC speaker tone, then one PCM device |
-| Graphics | Text output is enough | Framebuffer and GUI in a larger profile |
-| Power/platform | Reboot path if the machine supports it | RTC, shutdown, ACPI, USB, SMP |
-
-## Build profiles
-
-### `tiny32k`
-
-The acceptance profile for the 32 KiB target. It has one CPU, no heap, no
-framebuffer back buffer, no user processes, and no implicit device discovery.
-It includes only the selected boot path, bounded memory layout, fatal-fault
-handling, a text or serial console, and the one required input path. A feature
-is excluded if it breaches the measured boot-time or run-time limit.
-
-### `ancient-pc`
-
-An optional compatibility profile for the named legacy PC. It may add the
-machine's keyboard controller, timer/PIC, storage controller, sound device and
-network adapter. Its RAM requirement is measured independently; a PC BIOS may
-need more RAM than the kernel's own live allocation.
-
-### `full`
-
-The existing modern path remains separate while the tiny profile is developed.
-UEFI, x86-64, ACPI/APIC, AHCI, graphics, and user processes belong here unless a
-small-build measurement proves otherwise. A feature in this profile is not
-automatically available in `tiny32k`.
-
-## Implementation phases
-
-### Phase 0 — Pin the actual machine and memory contract
-
-- Name the first physical machine, CPU, chipset, firmware version, boot medium,
-  memory layout, display, keyboard, storage, NIC and sound device.
-- Confirm the 32 KiB cap as total installed RAM. Count firmware/loader scratch,
-  loaded code, stack, static state, tables and peak buffers. Report firmware
-  reservations separately; they still reduce RAM available to Aunivra.
-- Resolve the standard-BIOS blocker: the current QEMU PC firmware cannot start
-  the 32 KiB image. Choose a firmware/ROM path that actually exists on the
-  target; do not substitute a 1 MiB test and call it a 32 KiB boot.
-- Record the minimum CPU instruction set and boot-media access method. Avoid
-  assuming CPUID, SSE, PAE, ACPI, APIC, PCI, USB or BIOS extensions until the
-  named target proves them.
-- Decide which functions are mandatory in the 32 KiB image. The default is a
-  useful text kernel with keyboard and fault diagnostics; networking and audio
-  are later optional additions.
-
-**Exit gate:** a bootable hardware/emulator configuration and a byte-level
-memory map exist. The firmware can load the kernel within the same total-RAM
-limit.
-
-### Phase 1 — Small boot and CPU foundation
-
-- Keep the boot sector/ROM stub minimal and load only one kernel image.
-- Enter the simplest CPU mode that the target supports. For a true 8086/8088
-  target, use 16-bit real-mode code; for a 386-or-newer target, protected mode
-  is an option. Do not keep the current high-half x86-64 assumptions in the
-  tiny path.
-- Establish one bounded stack, known segment state and a fail-safe halt path.
-- Emit a short boot marker before complex initialization so a failure can be
-  localized to firmware, loader, CPU transition or kernel entry.
-- Assert linker load address, image end and maximum sectors. Reject an image
-  whose live code/data range overlaps stack or firmware-reserved memory.
-
-**Exit gate:** repeated cold boots on the selected target reach the kernel
-entry, with loader peak and loaded image included in the 32 KiB accounting.
-
-### Phase 2 — Memory ownership and fault handling
-
-- Use a fixed memory map and static storage first. Add no general heap until an
-  identified feature needs it.
-- Keep kernel text/data, writable state, stack, boot scratch, tables and device
-  buffers in separate named ranges. Define the owner and lifetime of every
-  range.
-- Bound stack depth and all queues/buffers. Avoid recursion, unbounded input,
-  large automatic arrays and copying entire files or packets.
-- Add only the fault/trap entries needed by the selected CPU. Log a compact
-  fault code and stop safely; full recovery and per-process exception handling
-  come later.
-- Add a build-time memory report for file size, loadable bytes, BSS, stack
-  reservation and boot peak. Add an assertion that rejects totals over 32 KiB.
-- On hardware with no MMU, state clearly that user/kernel memory isolation is
-  unavailable. Do not implement page-table structures solely for abstraction.
-
-**Exit gate:** every byte of RAM has an owner; an exhaustion or fatal-fault path
-does not corrupt memory or loop unpredictably.
-
-### Phase 3 — Diagnostics, console and basic input
-
-- Select the smallest output path the target actually has: serial, VGA text, a
-  ROM monitor, or another fixed console. Use one path in the tiny profile.
-- Add a compact panic message, version, memory report and boot status. Avoid
-  formatting libraries and large fonts in the low-memory build.
-- Add one keyboard driver only if the target supports it. Polling is acceptable
-  when its simplicity saves memory; otherwise use one interrupt path.
-- Keep the command line fixed-size and expose only built-in diagnostics such
-  as `help`, `version`, `mem`, `clear` and `reboot` when supported.
-- Handle malformed scan codes, line overflow and missing devices without
-  blocking startup.
-
-**Exit gate:** a person can identify the boot stage, enter a command, and get a
-bounded error response on the target.
-
-### Phase 4 — Clock, interrupts and idle behavior
-
-- Add a timer only when timeouts, sleep or scheduled work are required. Use the
-  target's simplest clock source (for legacy PC, usually PIT) and keep a
-  wrap-safe tick counter.
-- If using interrupts, initialize exactly one controller, mask unused lines,
-  acknowledge each handled interrupt and keep handlers short.
-- Retain polling for devices where it is more reliable or smaller. Do not add
-  ACPI/APIC routing to the tiny profile unless the actual board requires it.
-- Add an idle instruction only after interrupt wake-up is verified; otherwise
-  use the target's safe idle loop.
-
-**Exit gate:** timer/input events remain responsive, idle does not lose an
-event, and interrupt state remains within the memory budget.
-
-### Phase 5 — Device interface and storage
-
-- Define a tiny compile-time driver interface: initialize, read/write a bounded
-  block, poll or handle one event, report device failure. Avoid a dynamic
-  object/registry system in `tiny32k`.
-- Select one storage controller present on the target. Prefer a simple PIO
-  path over DMA when its memory and hardware cost is lower.
-- Start with read-only access to one small format or immutable image. Add path
-  normalization and bounds checks before file reads.
-- Add writes only after defining recovery from partial writes and the extra
-  metadata/buffer requirements. Skip AHCI/NVMe/USB storage unless the chosen
-  machine needs them.
-- Keep boot loading independent from runtime storage when possible; a ROM
-  kernel need not bring a filesystem into the core.
-
-**Exit gate:** a small file can be read from the selected device, malformed
-media is rejected, and the largest read fits the documented buffer cap.
-
-### Phase 6 — Execution model, syscalls and scheduler
-
-- Keep one kernel foreground task for `tiny32k` unless the machine has proven
-  spare RAM and needs concurrent work.
-- If applications are required, add one cooperative task first, then a small
-  fixed set of tasks with separately measured stacks.
-- Add user mode only when the CPU has a suitable protection/MMU model. Define
-  a minimal syscall ABI and validate every pointer/length before crossing the
-  boundary.
-- Add preemption, multiple isolated processes and a general scheduler only in
-  profiles whose RAM and CPU features support them.
-
-**Exit gate:** the chosen execution model is explicit, bounded, and can return
-from a task fault without corrupting the kernel.
-
-### Phase 7 — Networking
-
-Networking is an optional service, not a universal kernel requirement. Select
-the adapter before implementing protocols. Keep the network code out of
-`tiny32k` unless its complete code and buffer footprint passes the cap.
-
-1. Add the selected adapter's minimum driver and one bounded transmit/receive
-   buffer. Prefer NIC packet RAM or streaming access when the device provides
-   it; never allocate an unbounded packet queue.
-2. Add Ethernet framing and ARP for IPv4. Validate lengths, checksums, address
-   ranges and malformed/truncated frames.
-3. Add IPv4 and ICMP echo as the first end-to-end diagnostic.
-4. Add UDP with fixed datagram limits. Add DHCP/DNS only if automatic
-   configuration and host lookup are needed.
-5. Add TCP only if applications need reliable streams. Bound connections,
-   retransmit queues, window sizes and timeouts. TLS, certificates and a
-   browser are separate large features.
-6. Add a small socket API only after the protocol core is stable. Keep policy
-   and user services out of the interrupt handler.
-
-**Exit gate:** one named NIC can exchange packets with a peer, malformed
-traffic cannot exceed fixed buffers, and measured RAM stays within the profile
-cap. If this fails for 32 KiB, networking stays in `ancient-pc` or `full`.
-
-### Phase 8 — Audio
-
-Audio is optional. Begin with the target's simplest sound output and avoid a
-general media framework.
-
-1. Add a PC-speaker tone using the timer and speaker gate where available. It
-   needs no large sample buffer.
-2. Select one actual sound device before adding PCM. Use one sample format,
-   one channel count, a fixed DMA/ring buffer and a bounded playback queue.
-3. Add start/stop and underrun recovery. Do not add a mixer, resampler, codec
-   suite or sound server to the tiny kernel.
-4. Put controls and user-facing sound applications in user space when the
-   execution model permits it.
-
-**Exit gate:** a short sound plays without overruns on one named device. The
-driver, DMA memory and ring buffer are included in the profile budget. If they
-do not fit, keep audio out of `tiny32k`.
-
-### Phase 9 — Power, clock and hardware expansion
-
-- Add RTC reading only if wall-clock time is required; keep monotonic timer
-  ticks separate from calendar time.
-- Add a clean reboot path, then shutdown/power-off only for a documented
-  firmware/device method.
-- Consider USB, PCI enumeration, additional storage, mouse, and alternate
-  display formats one at a time, based on the selected physical machine.
-- Keep SMP/multicore and advanced power management outside the first tiny
-  profile. They require additional CPU state, locks, stacks and validation.
-
-**Exit gate:** each additional device has an exact supported model, a compile
-option, a known failure mode and a measured memory cost.
-
-### Phase 10 — Reliability, security and release
-
-- Validate all external lengths, disk metadata, network frames, syscalls and
-  user pointers before access. Use safe defaults and fail closed on malformed
-  input.
-- Make interrupt/shared state ownership explicit. Keep drivers from writing
-  into kernel memory outside their assigned buffers.
-- Test boot and reset repeatedly, memory exhaustion, stack high-water marks,
-  malformed disk/network data, missing devices and input overflow.
-- Verify the actual oldest machine. QEMU proves only its emulated devices and
-  firmware path; record board, CPU, firmware, media and RAM for hardware tests.
-- Publish a feature table per build profile with image size, peak boot RAM,
-  steady RAM, stack high-water mark, device set and known exclusions.
-
-**Exit gate:** release claims match observed hardware results, and the tiny
-profile remains within 32 KiB from firmware handoff through normal use.
-
-## Memory and feature admission rules
-
-- The 32 KiB cap is for the complete tiny boot/runtime path, not just the
-  kernel allocator or steady-state kernel-owned pages.
-- Count firmware scratch, boot code, loaded image, BSS, stack, interrupt/page
-  tables, static queues, DMA buffers and temporary copies at peak.
-- Keep a safety reserve. A feature is not accepted because it fits only when
-  measured in isolation; all enabled features must fit together.
-- Prefer compile-time features and one known driver per target. Keep optional
-  code and data absent from the tiny image.
-- If the core plus a requested network/audio device cannot fit, retain the
-  core target and publish a larger-memory profile for that feature.
-
-## Next implementation milestones
-
-Keep the standard kernel text-first and single-core. Keep the tiny image
-separate with a 32 KiB total physical RAM acceptance target. Make graphics
-and optional drivers compile-time choices. For each supported build, record
-image size, peak boot RAM, and steady-state RAM. Include firmware and loader
-usage in the tiny target budget.
-
-### 1. Restore and measure the tiny build
-
-- Resolve the unresolved `memcmp` reference in the default and optional-driver
-  builds. Check the memory routine configuration used by the regular i686 build.
-- Report loaded sections, BSS, stack reservation, and loader scratch. Build the
-  default image and the combination with ATA PIO, NE2000, and PC speaker enabled.
-- Pick the physical machine and firmware that define the 32 KiB boot contract.
-  Record a larger-RAM emulator smoke test separately from measured 32 KiB boot.
-
-**Acceptance:** both configurations link and have size reports. The 32 KiB
-profile is accepted when the selected target reaches a prompt within its measured
-total memory budget.
-
-### 2. Boot the standard kernel without graphics
-
-- Add an interactive serial console and route diagnostics through it from early
-  boot. Keep VGA text as an optional backend for supported legacy machines.
-- Make the framebuffer and its 3 MiB back buffer a build option. Verify the
-  existing GUI initializes in the graphics-enabled configuration.
-
-**Acceptance:** BIOS x86-64, BIOS i686, and UEFI x86-64 boot to a usable prompt
-with graphics disabled. Verify command input, a read-only file operation, fault
-output, and memory accounting. Run the existing GUI and shell tests with graphics
-enabled.
-
-### 3. Add blocking input and timer waits
-
-- Define syscall results for input, timeout, cancellation, and no device.
-  Preserve the existing polling ABI. Use the existing timer and input queue to
-  support waiting in the foreground process before introducing scheduling.
-- Check for queued events and enter idle without losing an interrupt between
-  the check and sleep. Have the user shell report unavailable input once and
-  return control.
-
-**Acceptance:** an idle shell stops polling. Input, timer expiry, cancellation,
-and missing-device behavior each have a regression check.
-
-### 4. Add a bounded read-only block-device interface
-
-- Use one interface for ATA PIO and AHCI. Define capacity, logical sector size,
-  supported transfer sizes, and errors for missing devices, timeouts, and I/O
-  failures. Keep filesystem parsing above the device interface.
-- Define recovery after a failed command and check that the next request either
-  succeeds or receives a clear device-unavailable result.
-
-**Acceptance:** FAT16/FAT32 reads work on the applicable backends. Test
-out-of-range requests, missing media, and recovery or clean failure after errors.
-
-### 5. Generalize process lifecycle
-
-- Replace the single nested child slot with a bounded process table and explicit
-  runnable, blocked, and exited states. Return child status through a wait
-  operation. Define ownership of address spaces, stacks, and input focus.
-- Start with cooperative scheduling on one CPU. Add timer preemption when
-  concurrent CPU-bound applications are part of the target use case.
-
-**Acceptance:** a parent can wait for exit, a blocked process can wake, and
-repeated exit, fault, and cancellation return memory usage to baseline.
-
-## First implementation batch
-
-Implement milestones 1 and 2. Add a repeatable regression command for the two
-tiny build configurations, the three standard boot configurations, and the
-graphics-enabled shell. Use measured image and RAM deltas when deciding which
-features ship by default.
-
-Select later drivers using the first physical targets. USB HID is a priority
-where PS/2 input is unavailable, and NVMe is a priority where the system disk
-requires it. Plan writable storage once an application needs persistence.
+# Aunivra low-memory kernel
+
+The target is **128 KiB of total guest RAM**. The default machine is a QEMU i440FX PC with one Pentium II CPU, the local APIC disabled, dual 8259 PICs, PIT, COM1 and an i8042 keyboard controller. The expanded build sizes the ring-3 task table from usable RAM. See [building and running](../README.md) and the [application ABI](application-abi.md).
+
+## Boot and memory
+
+The reset vector jumps to a 16-bit stub at `f000:0000`. It copies the loader and a sector-rounded kernel from ROM. The separate BIOS disk entry uses INT 13h extended reads for the same payload and selects VGA text mode. Both enter flat 32-bit protected mode, fill the kernel stack with a sentinel and call the entry at `0x1000`. The image packer checks the kernel segments, entry point and size. BSS arrives as zero-filled bytes, with no scratch copy in RAM.
+
+| Physical range, end excluded | Contents |
+| --- | --- |
+| `0x0000..0x1000` | Unused on ROM boot. Reserved for firmware on BIOS boot |
+| `0x1000..0x7000` | Kernel window. The loader copies only occupied sectors |
+| `0x7000..0x7400` | Gap |
+| `0x7400..0x7c00` | 2,048-byte kernel stack including traps |
+| `0x7c00..0x7e00` | Loader and GDT |
+| `0x7e00..0x8000` | Gap |
+| `0x8000..0x9000` | Legacy flat program only |
+| `0x9000..0xb000` | Page directory and page table while running a task |
+| `0xb000..0x1f000` | At 128 KiB, 20 pages for private ELF text, data and stacks |
+| `0x1f000..0x20000` | At 128 KiB, task records and page allocation map |
+
+The ROM reads QEMU fw_cfg RAM size. BIOS boot uses INT 12h and E820. The pool uses conventional memory below 640 KiB and contiguous RAM starting at 1 MiB up to a 2 GiB ceiling. Metadata grows with the pool and occupies its upper end. See the [virtual layout](application-abi.md) for permissions and guards.
+
+The core occupies seven sectors and the expanded kernel occupies 45 sectors including 3,068 bytes of zero fill. The legacy page and ELF areas are mutually exclusive.
+
+At 128 KiB the reserved 6 KiB core and 117 KiB expanded maximum exclude address gaps, ROM, device memory and host emulator overhead. The runner uses 112 KiB as the smallest tested expanded QEMU setting. The `mem` command reports the linked kernel size and observed kernel stack high-water mark. This measurement covers exercised paths only.
+
+## Kernel services
+
+- Core commands are `help`, `version`, `mem`, `uptime`, `clear` and `reboot`. COM1 runs at 115200 8N1. The PS/2 driver handles translated US scan set 1. The command limit is 48 bytes in the core and 96 with storage. IRQ0 wakes the idle CPU at 100 Hz. The 32-bit tick count and displayed uptime wrap after about 497 days.
+- `storage-ata-pio` adds `disk`, `readsector LBA`, `ls`, `cat NAME`, `ls data`, `save data/NAME TEXT` and `rm data/NAME`. A save replaces the whole file. Omitted text saves an empty file. Reads and writes use 512-byte LBA28 PIO sectors on the primary IDE channel. Busy operations yield to the timer after a short poll and time out at 30 seconds.
+- `programs` includes storage and adds `run NAME.elf [arguments]`. The optional `init` feature starts `init.elf` from the boot volume. Timer interrupts and `int 0x30` return to a round-robin scheduler on the kernel stack. User exceptions terminate the application. A kernel exception reports its vector and error and halts.
+- `audio-pc-speaker` adds `beep`. PIT channel 2 drives an 880 Hz tone for 12 timer ticks.
+- `network-ne2000` adds `net` and `netpoll`. The ISA adapter at port 0x300 stays idle until `net`. It answers ARP, ICMP echo and UDP echo on port 7 at 10.0.2.15/24. IPv4 options and fragments are dropped. There is no general socket API. The runner restricts QEMU user networking. The packet test uses a private loopback peer.
+
+## Storage layout and recovery
+
+**Primary master.** The 64 KiB image holds the boot sector at LBA 0, up to 48 kernel sectors and a flat read-only ustar archive at LBA 49. Its 39.5 KiB includes file headers, sector padding and two terminating sectors. There are at most 32 entries of up to 32 KiB each, subject to the total capacity. The kernel has no write command for this disk.
+
+**Primary slave.** The writable disk must have exactly 256 sectors and a valid `AUNIFS01` directory. The runner creates a blank image with [init-data.py](../scripts/init-data.py) once. It never reformats an existing disk. The first two sectors contain alternate copies of a directory with a generation number, CRC32 and 12 slots. Each slot owns two fixed banks of eight sectors, beginning at LBA `2 + 16 * slot`. The remaining sectors are unused. A directory entry stores the name, length, active bank and CRC32 of the file bytes.
+
+A save writes and flushes the inactive bank, writes a new directory to the other metadata sector, then flushes again. Deletion publishes a directory with an empty slot. Reopening selects the newest valid directory, with wraparound at 32 bits. An incomplete directory update leaves the older valid copy available. A bad file checksum rejects the read. A failed final flush leaves durability uncertain. Reopen and verify before retrying. Deleted data is not securely erased.
+
+## Verification
+
+Run these from the repository root after `.\scripts\build.ps1`. Each test creates its own temporary images.
+
+| Command | Checks |
+| --- | --- |
+| `python scripts/check-tiny.py` | Actual guest RAM, unused memory, core at 32 and 128 KiB, expanded at 128 KiB, idle, interrupts, reboot, absent devices, corrupt boot archive, PC speaker samples, NE2000 echo and legacy binary faults |
+| `python scripts/check-apps.py` | Preemption, interprocess I/O, independent editors, child fault recovery, ELF loading, argument and syscall limits, live page permissions at maximum allocation, cleanup, interruption, application replacement, persistence, full volume, directory generation rollover, interrupted updates, CRC errors, delayed and failed I/O, CPU variants, serial-only boot, BIOS keyboard and VGA text |
+| `python scripts/check-apps.py --cycles 1000` | Repeated edit, syscall, fault, replacement and memory tests, with regular reboots and readback |
+| `python scripts/check-apps.py --whpx --cycles 1000` | Host CPU execution through Windows Hypervisor Platform, with QEMU virtual devices |
+| `python scripts/check-whp.py` | Direct Windows Hypervisor Platform boot without QEMU, including 100 synthetic IRQ0 events, a ring-3 diagnostic, editor save and cold restart with an in-memory IDE disk |
+| `python scripts/check-apps.py --hours 24` | Accelerated guest time in QEMU TCG. The guest handles the PIT interrupts, sleeps, reads and updates a timestamp, checks memory, recovers from a fault and verifies the file at cold boot |
+
+The ROM assumes RAM and legacy device decoding already work. **Never flash it to a PC motherboard.** The separate SeaBIOS test uses 1 MiB and VGA text output. Hypervisor testing exercises CPU instructions on the host. The hypervisor checks use virtual I/O. The direct WHP check supplies timer interrupts at idle and does not measure real clock accuracy.
+
+### Physical board bring-up
+
+No physical target board has been verified. The first candidate needs an i686-compatible CPU, legacy BIOS with extended disk reads, an IDE primary master, PIC, PIT and COM1 or VGA plus a PS/2 keyboard. Firmware may require more than 128 KiB. Use an isolated test machine and dedicated boot media containing the `.img`. Leave personal disks disconnected. Without the exact data disk, the read-only exercises still work.
+
+1. Record the board, CPU, installed memory, BIOS version, IDE model and console. Capture the boot banner over COM1 at 115200 8N1 or view VGA text.
+2. Check `disk`, `ls`, `cat readme.txt`, `run hello.elf Hardware` and `run verify.elf`. Expect `Hello Hardware!` and `PASS memory, files and timer`.
+3. Check that `uptime` advances and `mem` reports stack use below 2,048 bytes. Verify keyboard input, Ctrl+C and reboot.
+4. With a separate compatible scratch slave, save a file with `run note.elf data/check.txt`, shut down after the save completes, cold boot and read it with `cat data/check.txt`. Record actual results independently of emulator results.
+
+The [32 KiB plan](32k-ancient-hardware-plan.md) and [larger-system milestones](milestone-audit.md) document earlier targets.
+
+For historical context, see the [earlier milestone plan](https://github.com/itsskiwee/Aunivra/blob/0028b38b1a1f4c2c47da93573d077510986199bd/implementation/kernel-feature-roadmap.md).

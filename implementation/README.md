@@ -1,5 +1,7 @@
 # Aunivra
 
+> This design record covers the larger BIOS and UEFI systems. The default build now targets a 128 KiB text-only machine. See the [current build instructions](../README.md) and [memory map](kernel-feature-roadmap.md).
+
 A small x86 operating system written in Rust, built for learning OS internals and optimization.
 
 ## Name and belief

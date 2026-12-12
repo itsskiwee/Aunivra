@@ -12,7 +12,7 @@ if (-not (Test-Path -LiteralPath $qemuPath)) { throw 'QEMU not found.' }
 $kernelPath = Join-Path $repo 'target/x86_64-unknown-none/release/aunivra-kernel'
 $loaderPath = Join-Path $repo 'target/x86_64-unknown-uefi/release/aunivra-loader-uefi.efi'
 if (-not (Test-Path -LiteralPath $kernelPath) -or -not (Test-Path -LiteralPath $loaderPath)) {
-    throw 'Run .\scripts\build.ps1 first.'
+    throw 'Run .\scripts\build.ps1 -Full first.'
 }
 $bootDir = Join-Path $repo 'build/uefi/EFI/BOOT'
 $kernelDir = Join-Path $repo 'build/uefi/AUNIVRA'

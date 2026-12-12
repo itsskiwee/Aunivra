@@ -1,8 +1,15 @@
-param([switch]$TestPanic, [switch]$TestException, [switch]$TestExceptionError, [switch]$TestDoubleFault, [switch]$TestUnexpectedIrq, [switch]$TestInput, [switch]$TestGraphics, [switch]$TestAllocator)
+param([switch]$Full, [switch]$TestPanic, [switch]$TestException, [switch]$TestExceptionError, [switch]$TestDoubleFault, [switch]$TestUnexpectedIrq, [switch]$TestInput, [switch]$TestGraphics, [switch]$TestAllocator)
 $ErrorActionPreference = 'Stop'
 
 $repo = Split-Path -Parent $PSScriptRoot
 Set-Location $repo
+
+# Keep the historical test switches on their original x86-64 path.
+if (-not $Full -and -not ($PSBoundParameters.Keys -like 'Test*')) {
+    & (Join-Path $PSScriptRoot 'build-tiny.ps1')
+    & (Join-Path $PSScriptRoot 'build-tiny.ps1') -Expanded
+    return
+}
 
 $kernelArgs = @('rustc', '--release', '-p', 'aunivra-kernel', '--target', 'x86_64-unknown-none')
 if ($TestPanic) { $kernelArgs += @('--features', 'test-panic') }

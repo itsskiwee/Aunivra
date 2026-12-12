@@ -556,30 +556,13 @@ pub fn syscall_dispatch(frame: *mut u64) {
                                     ..InputEvent::default()
                                 }
                             }
-                            crate::input::Event::Pointer(pointer) => {
-                                let event = InputEvent {
-                                    kind: INPUT_EVENT_POINTER,
-                                    dx: i32::from(pointer.dx),
-                                    dy: i32::from(pointer.dy),
-                                    buttons: u32::from(pointer.buttons),
-                                    ..InputEvent::default()
-                                };
-                                match crate::gui::handle(crate::mouse::PointerEvent {
-                                    dx: pointer.dx,
-                                    dy: pointer.dy,
-                                    buttons: pointer.buttons,
-                                }) {
-                                    crate::gui::Action::Help => {
-                                        crate::graphics::print(format_args!(
-                                            "Commands: help pwd ls cd cat echo clear version exit\n"
-                                        ));
-                                    }
-                                    crate::gui::Action::Clear => crate::graphics::clear_console(),
-                                    crate::gui::Action::None => {}
-                                }
-                                crate::gui::redraw();
-                                event
-                            }
+                            crate::input::Event::Pointer(pointer) => InputEvent {
+                                kind: INPUT_EVENT_POINTER,
+                                dx: i32::from(pointer.dx),
+                                dy: i32::from(pointer.dy),
+                                buttons: u32::from(pointer.buttons),
+                                ..InputEvent::default()
+                            },
                         };
                         unsafe {
                             ptr::copy_nonoverlapping(
@@ -661,12 +644,10 @@ pub fn syscall_dispatch(frame: *mut u64) {
         }
         6 => {
             crate::graphics::clear_console();
-            crate::gui::redraw();
             0
         }
         7 => {
             crate::graphics::backspace();
-            crate::gui::redraw();
             0
         }
         _ => u64::MAX,

@@ -7,7 +7,7 @@ Set-Location $repo
 & (Join-Path $PSScriptRoot 'build-bios.ps1') -TestException:$TestException -TestExceptionError:$TestExceptionError -TestInput:$TestInput -TestDoubleFault:$TestDoubleFault -TestUnexpectedIrq:$TestUnexpectedIrq -TestGraphics:$TestGraphics -TestAllocator:$TestAllocator
 if ($LASTEXITCODE -ne 0) { throw 'BIOS build failed.' }
 
-& (Join-Path $PSScriptRoot 'build.ps1') -TestException:$TestException -TestExceptionError:$TestExceptionError -TestInput:$TestInput -TestDoubleFault:$TestDoubleFault -TestUnexpectedIrq:$TestUnexpectedIrq -TestGraphics:$TestGraphics -TestAllocator:$TestAllocator
+& (Join-Path $PSScriptRoot 'build.ps1') -Full -TestException:$TestException -TestExceptionError:$TestExceptionError -TestInput:$TestInput -TestDoubleFault:$TestDoubleFault -TestUnexpectedIrq:$TestUnexpectedIrq -TestGraphics:$TestGraphics -TestAllocator:$TestAllocator
 if ($LASTEXITCODE -ne 0) { throw 'UEFI build failed.' }
 
 cargo rustc --release -p aunivra-user-shell --target x86_64-unknown-none -- -C relocation-model=static -C link-arg=-Tcrates/user-shell/linker.ld

@@ -1,5 +1,7 @@
 # Milestone 12: graphical shell
 
+> Historical milestone. The kernel window and all GUI handlers have been removed. The text shells remain available. See the [current build instructions](../README.md) and [memory map](kernel-feature-roadmap.md).
+
 Status: in progress. The kernel-side command shell and separately launchable
 x86-64 user-mode shell both work, including the movable graphical window,
 bounded read-only filesystem syscalls, and one nested child-app launch. QEMU

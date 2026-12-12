@@ -1,124 +1,126 @@
-//! Bounded, polling ATA PIO access to the legacy primary-master device.
-//! The driver is read-only and supports LBA28 sectors only.
+//! Polled primary IDE, 512-byte sectors. The boot master is always read-only.
+use crate::{inb, outb, timer};
+use aunivra_tiny_abi::{Result, error::*};
+use core::arch::asm;
 
-use crate::{inb, inw, outb};
-
-const DATA: u16 = 0x1f0;
-const ERROR_FEATURES: u16 = 0x1f1;
-const SECTOR_COUNT: u16 = 0x1f2;
-const LBA_LOW: u16 = 0x1f3;
-const LBA_MID: u16 = 0x1f4;
-const LBA_HIGH: u16 = 0x1f5;
-const DRIVE_HEAD: u16 = 0x1f6;
-const STATUS_COMMAND: u16 = 0x1f7;
-const ALT_STATUS_CONTROL: u16 = 0x3f6;
-
-const STATUS_ERR: u8 = 0x01;
-const STATUS_DRQ: u8 = 0x08;
-const STATUS_DF: u8 = 0x20;
-const STATUS_BSY: u8 = 0x80;
-const POLL_LIMIT: u32 = 1_000_000;
-const LBA28_MAX: u32 = 0x0fff_ffff;
+pub type Sector = [u8; 512];
+pub const DATA_SECTORS: u32 = 256;
+const STATUS: u16 = 0x1f7;
 
 #[derive(Clone, Copy)]
-pub enum Error {
-    NoDevice,
-    Timeout,
-    DeviceFault,
-    DeviceError(u8),
-    Unsupported,
-    OutOfRange,
+pub enum Disk {
+    Boot = 0,
+    Data = 0x10,
 }
 
-pub fn identify(words: &mut [u16; 256]) -> Result<u32, Error> {
-    select_master();
-    unsafe {
-        outb(SECTOR_COUNT, 0);
-        outb(LBA_LOW, 0);
-        outb(LBA_MID, 0);
-        outb(LBA_HIGH, 0);
-        outb(STATUS_COMMAND, 0xec);
-    }
-    let status = unsafe { inb(STATUS_COMMAND) };
-    if status == 0 || status == 0xff {
-        return Err(Error::NoDevice);
-    }
-    let status = wait_not_busy()?;
-    if status & STATUS_DRQ == 0 {
-        return Err(Error::Unsupported);
-    }
-    read_words(words);
-    let sectors = (u32::from(words[61]) << 16) | u32::from(words[60]);
-    Ok(sectors.min(LBA28_MAX + 1))
-}
-
-pub fn read_sector(lba: u32, words: &mut [u16; 256]) -> Result<(), Error> {
-    if lba > LBA28_MAX {
-        return Err(Error::OutOfRange);
-    }
-    select_master();
-    unsafe {
-        outb(DRIVE_HEAD, 0xe0 | ((lba >> 24) as u8 & 0x0f));
-        delay_400ns();
-        outb(SECTOR_COUNT, 1);
-        outb(LBA_LOW, lba as u8);
-        outb(LBA_MID, (lba >> 8) as u8);
-        outb(LBA_HIGH, (lba >> 16) as u8);
-        outb(STATUS_COMMAND, 0x20);
-    }
-    let status = wait_not_busy()?;
-    if status & STATUS_DRQ == 0 {
-        return Err(device_status_error(status));
-    }
-    read_words(words);
-    Ok(())
-}
-
-fn select_master() {
-    unsafe {
-        outb(DRIVE_HEAD, 0xa0);
-        delay_400ns();
-    }
-}
-
-fn delay_400ns() {
-    unsafe {
-        let _ = inb(ALT_STATUS_CONTROL);
-        let _ = inb(ALT_STATUS_CONTROL);
-        let _ = inb(ALT_STATUS_CONTROL);
-        let _ = inb(ALT_STATUS_CONTROL);
-    }
-}
-
-fn wait_not_busy() -> Result<u8, Error> {
-    let mut remaining = POLL_LIMIT;
-    while remaining != 0 {
-        let status = unsafe { inb(STATUS_COMMAND) };
-        if status == 0 || status == 0xff {
-            return Err(Error::NoDevice);
+fn delay() {
+    for _ in 0..4 {
+        unsafe {
+            inb(0x3f6);
         }
-        if status & STATUS_BSY == 0 {
-            return if status & (STATUS_ERR | STATUS_DF) == 0 {
-                Ok(status)
-            } else {
-                Err(device_status_error(status))
-            };
+    }
+}
+
+// Wait for DRQ before transferring and for its deassertion after the transfer.
+fn wait(data: bool) -> Result<()> {
+    delay();
+    // A fast CPU can finish a fixed poll budget before a slow write completes.
+    // Poll briefly for normal PIO, then yield until the next 100 Hz timer IRQ.
+    let start = timer::ticks();
+    loop {
+        for _ in 0..2048 {
+            let status = unsafe { inb(STATUS) };
+            if status == 0 || status == 0xff {
+                return Err(NO_DEVICE);
+            }
+            if status & 0x80 != 0 {
+                continue;
+            }
+            if status & 0x21 != 0 {
+                return Err(IO);
+            }
+            if (status & 8 != 0) == data {
+                return Ok(());
+            }
         }
-        remaining -= 1;
-    }
-    Err(Error::Timeout)
-}
-
-fn device_status_error(status: u8) -> Error {
-    if status & STATUS_DF != 0 {
-        Error::DeviceFault
-    } else {
-        Error::DeviceError(unsafe { inb(ERROR_FEATURES) })
+        if timer::ticks().wrapping_sub(start) >= 30 * timer::TICKS_PER_SECOND {
+            return Err(TIMEOUT);
+        }
+        // Disk requests only run in the foreground with IRQ0 enabled.
+        unsafe { asm!("hlt", options(nomem, nostack)) };
     }
 }
 
-fn read_words(words: &mut [u16; 256]) {
-    for word in words {
-        *word = unsafe { inw(DATA) };
+impl Disk {
+    fn command(self, lba: u32, op: u8) -> Result<()> {
+        if lba >= 1 << 28 {
+            return Err(INVALID);
+        }
+        // Do not issue a new command over a timed-out transfer.
+        let status = unsafe { inb(STATUS) };
+        if status != 0xff && status & 0x88 != 0 {
+            return Err(IO);
+        }
+        let identify = op == 0xec;
+        let mode = if identify { 0xa0 } else { 0xe0 };
+        unsafe {
+            outb(0x1f6, mode | self as u8 | (lba >> 24) as u8);
+            delay();
+            outb(0x1f2, u8::from(!identify));
+            outb(0x1f3, lba as u8);
+            outb(0x1f4, (lba >> 8) as u8);
+            outb(0x1f5, (lba >> 16) as u8);
+            outb(STATUS, op);
+        }
+        wait(true)
     }
+
+    pub fn identify(self, sector: &mut Sector) -> Result<u32> {
+        self.command(0, 0xec)?;
+        receive(sector)?;
+        let word = |i: usize| u16::from_le_bytes([sector[2 * i], sector[2 * i + 1]]);
+        // LBA support and no extended logical sector size.
+        if word(49) & 0x200 == 0 || word(106) & 0xd000 == 0x5000 {
+            return Err(IO);
+        }
+        Ok(((u32::from(word(61)) << 16) | u32::from(word(60))).min(1 << 28))
+    }
+
+    pub fn read(self, lba: u32, sector: &mut Sector) -> Result<()> {
+        self.command(lba, 0x20)?;
+        receive(sector)
+    }
+}
+
+fn receive(sector: &mut Sector) -> Result<()> {
+    // Exactly 256 words. DS and ES are flat and the kernel keeps DF clear.
+    unsafe {
+        asm!("rep insw", in("dx") 0x1f0u16, inout("ecx") 256u32 => _,
+            inout("edi") sector.as_mut_ptr() => _, options(nostack, preserves_flags));
+    }
+    wait(false)
+}
+
+/// The caller mounts a checksummed data disk before any write. No master
+/// address or arbitrary port is accepted by this API.
+pub fn write_data(lba: u32, sector: &Sector) -> Result<()> {
+    if lba >= DATA_SECTORS {
+        return Err(INVALID);
+    }
+    Disk::Data.command(lba, 0x30)?;
+    unsafe {
+        // LLVM reserves ESI in some i686 functions. Preserve it locally.
+        asm!("push esi", "mov esi, {source}", "rep outsw", "pop esi",
+            source = in(reg) sector.as_ptr(), in("dx") 0x1f0u16, inout("ecx") 256u32 => _,
+            options(preserves_flags));
+    }
+    wait(false)
+}
+
+pub fn flush_data() -> Result<()> {
+    // Only called immediately after successful data-slave writes.
+    unsafe {
+        outb(STATUS, 0xe7);
+    }
+    wait(false)
 }

@@ -45,39 +45,6 @@ def user_output(vm):
     return vm.serial().replace("AUNIVRA: USER_OUTPUT ", "")
 
 
-def send_mouse(vm, dx=0, dy=0, down=None):
-    events = []
-    if dx:
-        events.append({"type": "rel", "data": {"axis": "x", "value": dx}})
-    if dy:
-        events.append({"type": "rel", "data": {"axis": "y", "value": dy}})
-    if down is not None:
-        events.append({"type": "btn", "data": {"button": "left", "down": down}})
-    vm.qmp("input-send-event", events=events)
-
-
-def mouse_step(vm, dx=0, dy=0, down=None):
-    before = vm.serial().count("AUNIVRA: POINTER")
-    send_mouse(vm, dx, dy, down)
-    vm.wait(lambda: vm.serial().count("AUNIVRA: POINTER") > before)
-
-
-def move_pointer(vm, dx, dy):
-    while dx or dy:
-        step_x = max(-100, min(100, dx))
-        step_y = max(-100, min(100, dy))
-        mouse_step(vm, step_x, step_y)
-        dx -= step_x
-        dy -= step_y
-
-
-def window_column(vm, name):
-    for row in text_rows(vm.screenshot(name)):
-        if "AUNIVRA /" in row:
-            return row.index("AUNIVRA /")
-    return None
-
-
 def type_command(vm, command):
     keymap = {" ": "spc", "/": "slash", "-": "minus", ".": "dot"}
     for character in command:
@@ -281,7 +248,7 @@ def build_fat32_fixture():
 def check(mode, qemu, ovmf, image):
     with Machine(mode, image, f"shell-{mode}", qemu, ovmf) as vm:
         vm.wait(lambda: "AUNIVRA: KEYBOARD_READY" in vm.serial())
-        vm.wait(lambda: "AUNIVRA: GUI_READY" in vm.serial())
+        assert "AUNIVRA: GUI_READY" not in vm.serial()
         wait_text(vm, f"shell-{mode}", "/>")
 
         type_command(vm, "help")
@@ -305,40 +272,8 @@ def check(mode, qemu, ovmf, image):
         type_command(vm, "pwd")
         wait_text(vm, f"shell-{mode}", "/")
 
-        original_column = vm.wait(lambda: column if (column := window_column(
-            vm, f"shell-{mode}")) is not None else None)
-        move_pointer(vm, 236, 154)
-        mouse_step(vm, down=True)
-        mouse_step(vm, 24, 0, True)
-        mouse_step(vm, down=False)
-        move_pointer(vm, 0, 0)
-        moved_column = vm.wait(lambda: column if (column := window_column(
-            vm, f"shell-{mode}")) is not None and column > original_column else None)
-        assert moved_column > original_column
-
-        # Clear the console from the window, then invoke Help from its button.
-        move_pointer(vm, 66, 179)
-        mouse_step(vm, down=True)
-        mouse_step(vm, down=False)
-        def was_cleared():
-            screen_rows = text_rows(vm.screenshot(f"shell-{mode}"))
-            return screen_rows if "/>" in screen_rows[0] and not any(
-                "Commands:" in row for row in screen_rows
-            ) else None
-        vm.wait(was_cleared)
-        move_pointer(vm, -98, 0)
-        mouse_step(vm, down=True)
-        mouse_step(vm, down=False)
-        wait_text(vm, f"shell-{mode}", "Commands:")
-
-        move_pointer(vm, 265, -179)
-        mouse_step(vm, down=True)
-        mouse_step(vm, down=False)
-        vm.wait(lambda: window_column(vm, f"shell-{mode}") is None)
-        move_pointer(vm, -983, -516)
-        mouse_step(vm, down=True)
-        mouse_step(vm, down=False)
-        vm.wait(lambda: window_column(vm, f"shell-{mode}") is not None)
+        type_command(vm, "clear")
+        vm.wait(lambda: "/>" in text_rows(vm.screenshot(f"shell-{mode}"))[0])
 
         if mode == "pentium2":
             type_command(vm, "run")

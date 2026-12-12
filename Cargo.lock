@@ -28,8 +28,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aunivra-tiny-abi"
+version = "0.1.0"
+
+[[package]]
 name = "aunivra-tiny-kernel"
 version = "0.1.0"
+dependencies = [
+ "aunivra-tiny-abi",
+]
 
 [[package]]
 name = "aunivra-tiny-loader"

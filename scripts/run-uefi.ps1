@@ -26,7 +26,7 @@ if (-not (Test-Path -LiteralPath $OvmfCode)) {
 }
 
 $efi = Join-Path $repo 'target/x86_64-unknown-uefi/release/aunivra-loader-uefi.efi'
-if (-not (Test-Path -LiteralPath $efi)) { throw 'Build first with .\scripts\build.ps1' }
+if (-not (Test-Path -LiteralPath $efi)) { throw 'Build first with .\scripts\build.ps1 -Full' }
 if ($KernelImage -and -not [System.IO.Path]::IsPathRooted($KernelImage)) {
     $KernelImage = Join-Path $repo $KernelImage
 }

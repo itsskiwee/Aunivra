@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+const _: &str = include_str!("../linker.ld");
+
 use aunivra_boot_protocol::{INPUT_EVENT_KEY, INPUT_KEY_EXTENDED, INPUT_KEY_PRESSED, InputEvent};
 use core::{arch::asm, panic::PanicInfo, ptr};
 

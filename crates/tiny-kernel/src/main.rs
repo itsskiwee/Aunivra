@@ -1,37 +1,65 @@
 #![no_std]
 #![no_main]
 
+// Make Cargo relink if the memory layout changes.
+const _: &str = include_str!("../linker.ld");
+
 use core::{arch::asm, panic::PanicInfo, ptr};
 
-mod interrupts;
-mod timer;
+#[cfg(feature = "storage-ata-pio")]
+mod ata_pio;
 #[cfg(feature = "audio-pc-speaker")]
 mod audio;
 #[cfg(feature = "storage-ata-pio")]
-mod ata_pio;
+mod files;
+mod interrupts;
 #[cfg(feature = "network-ne2000")]
 mod ne2000;
+#[cfg(feature = "network-ne2000")]
+mod net;
+#[cfg(feature = "programs")]
+mod task;
+mod timer;
 
-core::arch::global_asm!(include_str!("traps.S"), options(att_syntax));
+core::arch::global_asm!(include_str!("traps.S"), programs = const cfg!(feature = "programs") as u8, options(att_syntax));
+#[cfg(feature = "programs")]
+core::arch::global_asm!(include_str!("task.S"), options(att_syntax));
 
 const VGA: *mut u16 = 0x000b_8000 as *mut u16;
 const WIDTH: usize = 80;
 const HEIGHT: usize = 25;
 const COLOR: u16 = 0x0f00;
-const LINE_CAPACITY: usize = 48;
+const LINE_CAPACITY: usize = if cfg!(feature = "storage-ata-pio") {
+    96
+} else {
+    48
+};
 
-#[cfg(feature = "storage-ata-pio")]
-static mut ATA_WORDS: [u16; 256] = [0; 256];
-#[cfg(feature = "network-ne2000")]
-static mut NETWORK_FRAME: [u8; 1518] = [0; 1518];
-
+#[derive(Default)]
 struct Console {
+    vga: bool,
     column: usize,
     row: usize,
+    cr: bool,
+    extended: u8,
+    shift: u8,
+    ctrl: u8,
+    #[cfg(feature = "programs")]
+    keys: [u8; 32],
+    #[cfg(feature = "programs")]
+    key_count: usize,
+    #[cfg(feature = "network-ne2000")]
+    network: net::Link,
 }
 
 impl Console {
     fn clear(&mut self) {
+        for b in b"\x1b[2J\x1b[H" {
+            serial(*b);
+        }
+        if !self.vga {
+            return;
+        }
         for index in 0..WIDTH * HEIGHT {
             // SAFETY: VGA text memory is a device aperture, not ordinary RAM.
             unsafe { ptr::write_volatile(VGA.add(index), COLOR | u16::from(b' ')) };
@@ -41,6 +69,13 @@ impl Console {
     }
 
     fn put(&mut self, byte: u8) {
+        if byte == b'\n' {
+            serial(b'\r');
+        }
+        serial(byte);
+        if !self.vga {
+            return;
+        }
         if byte == b'\r' {
             self.column = 0;
             return;
@@ -64,34 +99,151 @@ impl Console {
         }
     }
 
+    #[cfg(feature = "storage-ata-pio")]
+    fn text(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.put(match b {
+                b'\n' | b' '..=b'~' => b,
+                _ => b'.',
+            });
+        }
+    }
+
+    fn input(&mut self) -> Option<u8> {
+        let status = unsafe { inb(COM + 5) };
+        if status != 0xff && status & 1 != 0 {
+            let b = unsafe { inb(COM) };
+            let skip = self.cr && b == b'\n';
+            self.cr = b == b'\r';
+            return (!skip && status & 0x1e == 0).then_some(if self.cr { b'\n' } else { b });
+        }
+        let scan = poll_scancode()?;
+        if self.extended == 0xe0 {
+            self.extended = 0;
+            match scan {
+                0x1d => self.ctrl |= 2,
+                0x9d => self.ctrl &= !2,
+                0x1c => return Some(b'\n'),
+                0x35 => return Some(b'/'),
+                _ => {}
+            }
+            return None;
+        }
+        if self.extended > 0 {
+            self.extended -= 1;
+            return None;
+        }
+        match scan {
+            // A release already queued at reset can still be an untranslated
+            // set-2 F0 pair. Never interpret its second byte as a key press.
+            0xe0 => self.extended = 0xe0,
+            0xf0 => self.extended = 1,
+            0xe1 => self.extended = 5,
+            0x1d => self.ctrl |= 1,
+            0x9d => self.ctrl &= !1,
+            0x2a => self.shift |= 1,
+            0xaa => self.shift &= !1,
+            0x36 => self.shift |= 2,
+            0xb6 => self.shift &= !2,
+            0x2e if self.ctrl != 0 => return Some(3),
+            0x1c => return Some(b'\n'),
+            0x0e => return Some(8),
+            #[cfg(feature = "programs")]
+            0x31 if self.ctrl != 0 => return Some(14),
+            #[cfg(feature = "programs")]
+            0x0f => return Some(9),
+            #[cfg(feature = "programs")]
+            0x01 => return Some(27),
+            _ => return key_ascii(scan, self.shift != 0),
+        }
+        None
+    }
+
+    // Keep ordinary typeahead while a program runs. Ctrl+C is checked even
+    // when the queue is full or the program never makes a system call.
+    #[cfg(feature = "programs")]
+    fn interrupted(&mut self) -> bool {
+        match self.input() {
+            Some(3) => {
+                self.key_count = 0;
+                self.write(b"^C\n");
+                return true;
+            }
+            Some(b) if self.key_count < self.keys.len() => {
+                self.keys[self.key_count] = b;
+                self.key_count += 1;
+            }
+            Some(last) => {
+                self.key_count = 0;
+                self.write(b"input queue full, cancelled\n");
+                // A pasted suffix must never become a fresh shell command.
+                if last != b'\n' {
+                    self.write(b"Press Enter to continue\n");
+                    loop {
+                        match self.input() {
+                            Some(b'\n' | 3) => break,
+                            Some(_) => {}
+                            None => self.idle(),
+                        }
+                    }
+                }
+                return true;
+            }
+            None => {}
+        }
+        false
+    }
+
+    #[cfg(feature = "programs")]
+    fn queued(&mut self) -> Option<u8> {
+        if self.key_count == 0 {
+            return None;
+        }
+        let b = self.keys[0];
+        self.keys.copy_within(1..self.key_count, 0);
+        self.key_count -= 1;
+        Some(b)
+    }
+
+    fn next_key(&mut self) -> Option<u8> {
+        #[cfg(feature = "programs")]
+        if let Some(b) = self.queued() {
+            return Some(b);
+        }
+        self.input()
+    }
+
+    fn idle(&mut self) {
+        #[cfg(feature = "network-ne2000")]
+        if self.network.poll() {
+            return;
+        }
+        // IRQ0 bounds polling latency to one 10 ms tick.
+        unsafe { asm!("hlt", options(nomem, nostack)) };
+    }
+
     fn newline(&mut self) {
         self.column = 0;
         if self.row + 1 < HEIGHT {
             self.row += 1;
         } else {
-            for row in 1..HEIGHT {
-                for column in 0..WIDTH {
-                    // SAFETY: source and destination stay in VGA text memory.
-                    unsafe {
-                        let value = ptr::read_volatile(VGA.add(row * WIDTH + column));
-                        ptr::write_volatile(VGA.add((row - 1) * WIDTH + column), value);
-                    }
+            // Shift one row at a time in the text aperture, without a shadow buffer.
+            unsafe {
+                for cell in 0..(HEIGHT - 1) * WIDTH {
+                    ptr::write_volatile(VGA.add(cell), ptr::read_volatile(VGA.add(cell + WIDTH)));
                 }
-            }
-            for column in 0..WIDTH {
-                // SAFETY: the final row is inside the VGA text aperture.
-                unsafe {
-                    ptr::write_volatile(
-                        VGA.add((HEIGHT - 1) * WIDTH + column),
-                        COLOR | u16::from(b' '),
-                    );
+                for cell in (HEIGHT - 1) * WIDTH..HEIGHT * WIDTH {
+                    ptr::write_volatile(VGA.add(cell), COLOR | u16::from(b' '));
                 }
             }
         }
     }
 
     fn backspace(&mut self) {
-        if self.column == 0 && self.row == 0 {
+        for b in b"\x08 \x08" {
+            serial(*b);
+        }
+        if !self.vga || (self.column == 0 && self.row == 0) {
             return;
         }
         if self.column == 0 {
@@ -105,17 +257,52 @@ impl Console {
     }
 }
 
+const COM: u16 = 0x3f8;
+
+fn serial(byte: u8) {
+    for _ in 0..65536 {
+        let status = unsafe { inb(COM + 5) };
+        if status == 0xff {
+            return;
+        }
+        if status & 0x20 != 0 {
+            unsafe { outb(COM, byte) };
+            break;
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
-    // The BIOS loader enters protected mode with a flat map, interrupts
-    // masked and a stack in the final 2 KiB of the 32 KiB address range.
-    unsafe { asm!("cli", options(nomem, nostack)) };
+pub extern "C" fn _start(bios: u32, _end: usize, _low: usize) -> ! {
+    unsafe {
+        outb(COM + 3, 0x80);
+        outb(COM, 1); // 115200 baud, 8N1
+        outb(COM + 1, 0);
+        outb(COM + 3, 3);
+        outb(COM + 1, 0);
+        outb(COM + 2, 7);
+        outb(COM + 4, 3);
+        if bios == 0 {
+            // i8042 translation to set 1, IRQs masked.
+            if controller_write(0x64, 0x60) {
+                controller_write(0x60, 0x64);
+            }
+        }
+    }
+    let mut console = Console {
+        vga: bios != 0,
+        ..Console::default()
+    };
+    console.clear();
+    console.write(b"AUNIVRA i686\n");
+    #[cfg(feature = "programs")]
+    task::initialize(_end, _low);
     interrupts::install();
     timer::initialize();
     unsafe { asm!("sti", options(nomem, nostack)) };
-    let mut console = Console { column: 0, row: 0 };
-    console.clear();
-    console.write(b"AUNIVRA tiny kernel\n32 KiB RAM profile\nType help for commands.\n");
+    #[cfg(feature = "init")]
+    files::command(&mut console, b"run", b"init.elf");
+    console.write(b"Type help for commands.\n");
     command_loop(&mut console)
 }
 
@@ -124,120 +311,153 @@ fn command_loop(console: &mut Console) -> ! {
     loop {
         console.write(b"> ");
         let mut length = 0;
+        let mut overflow = false;
         loop {
-            let Some(scan) = poll_scancode() else {
+            let Some(byte) = console.next_key() else {
+                console.idle();
                 continue;
             };
-            if scan & 0x80 != 0 {
-                continue;
-            }
-            if scan == 0x1c {
-                console.newline();
-                dispatch(console, &line[..length]);
-                break;
-            }
-            if scan == 0x0e {
-                if length != 0 {
+            match byte {
+                b'\r' | b'\n' => {
+                    console.put(b'\n');
+                    if overflow {
+                        console.write(b"line too long\n");
+                    } else {
+                        dispatch(console, &mut line[..length]);
+                    }
+                    break;
+                }
+                3 => {
+                    console.write(b"^C\n");
+                    break;
+                }
+                8 | 127 if length != 0 => {
                     length -= 1;
                     console.backspace();
                 }
-                continue;
-            }
-            if let Some(byte) = key_ascii(scan) {
-                if length < LINE_CAPACITY {
+                b' '..=b'~' if length < LINE_CAPACITY => {
                     line[length] = byte;
                     length += 1;
                     console.put(byte);
                 }
+                b' '..=b'~' => overflow = true,
+                _ => {}
             }
         }
     }
 }
 
-fn dispatch(console: &mut Console, command: &[u8]) {
+fn split(line: &[u8]) -> (&[u8], &[u8]) {
+    match line.iter().position(|&b| b == b' ') {
+        Some(i) => (&line[..i], &line[i + 1..]),
+        None => (line, b""),
+    }
+}
+
+fn dispatch(console: &mut Console, line: &mut [u8]) {
+    let cmd_len = split(line).0.len();
+    line[..cmd_len].make_ascii_lowercase();
+    let (command, _args) = split(line);
+    if !_args.is_empty() {
+        #[cfg(feature = "storage-ata-pio")]
+        files::command(console, command, _args);
+        #[cfg(not(feature = "storage-ata-pio"))]
+        console.write(b"unknown command; type help\n");
+        return;
+    }
     if command.is_empty() {
         return;
     }
-    if equals(command, b"help") {
+    if command == b"help" {
         console.write(b"help version mem uptime");
         #[cfg(feature = "audio-pc-speaker")]
         console.write(b" beep");
         #[cfg(feature = "storage-ata-pio")]
-        console.write(b" disk readsector");
+        console.write(b" disk readsector ls cat save rm");
         #[cfg(feature = "network-ne2000")]
         console.write(b" net netpoll");
+        #[cfg(feature = "programs")]
+        console.write(b" run");
         console.write(b" clear reboot\n");
-    } else if equals(command, b"version") {
-        console.write(b"Aunivra tiny x86 BIOS kernel\n");
-    } else if equals(command, b"mem") {
-        let conventional_kib = unsafe { ptr::read_volatile(0x0413 as *const u16) };
-        console.write(b"BIOS conventional memory: ");
-        write_decimal(console, u32::from(conventional_kib));
-        console.write(b" KiB\n");
-    } else if equals(command, b"uptime") {
+    } else if command == b"version" {
+        console.write(b"Aunivra i686 ");
+        console.write(env!("CARGO_PKG_VERSION").as_bytes());
+        console.put(b'\n');
+    } else if command == b"mem" {
+        unsafe extern "C" {
+            static __kernel_end: u8;
+        }
+        console.write(b"Kernel bytes: ");
+        write_decimal(console, ptr::addr_of!(__kernel_end) as u32 - 0x1000);
+        let mut p = 0x7400;
+        while p < 0x7c00 && unsafe { ptr::read_volatile(p as *const u32) } == 0xa5a5a5a5 {
+            p += 4;
+        }
+        console.write(b" stack high water: ");
+        write_decimal(console, 0x7c00 - p);
+        console.write(b"/2048 B\n");
+        #[cfg(feature = "programs")]
+        task::report(console);
+    } else if command == b"uptime" {
         console.write(b"Uptime: ");
         write_decimal(console, timer::ticks() / timer::TICKS_PER_SECOND);
         console.write(b" seconds\n");
-    } else if equals(command, b"beep") {
-        #[cfg(feature = "audio-pc-speaker")]
-        audio::beep(console);
-        #[cfg(not(feature = "audio-pc-speaker"))]
-        console.write(b"audio is disabled in this build\n");
-    } else if equals(command, b"disk") {
-        #[cfg(feature = "storage-ata-pio")]
-        disk_info(console);
-        #[cfg(not(feature = "storage-ata-pio"))]
-        console.write(b"ATA PIO is disabled in this build\n");
-    } else if command.starts_with(b"readsector ") {
-        #[cfg(feature = "storage-ata-pio")]
-        read_sector_command(console, &command[11..]);
-        #[cfg(not(feature = "storage-ata-pio"))]
-        console.write(b"ATA PIO is disabled in this build\n");
-    } else if equals(command, b"net") {
-        #[cfg(feature = "network-ne2000")]
-        network_info(console);
-        #[cfg(not(feature = "network-ne2000"))]
-        console.write(b"NE2000 networking is disabled in this build\n");
-    } else if equals(command, b"netpoll") {
-        #[cfg(feature = "network-ne2000")]
-        network_poll(console);
-        #[cfg(not(feature = "network-ne2000"))]
-        console.write(b"NE2000 networking is disabled in this build\n");
-    } else if equals(command, b"clear") {
+    } else if command == b"clear" {
         console.clear();
-    } else if equals(command, b"reboot") {
-        unsafe { outb(0x64, 0xfe) };
-        loop {
-            unsafe { asm!("cli; hlt", options(nomem, nostack)) };
+    } else if command == b"reboot" {
+        if controller_write(0x64, 0xfe) {
+            halt_forever();
         }
+        console.write(b"reboot unavailable\n");
     } else {
-        console.write(b"unknown command; type help\n");
+        match command {
+            #[cfg(feature = "audio-pc-speaker")]
+            b"beep" => audio::beep(console),
+            #[cfg(feature = "network-ne2000")]
+            b"net" => net::start(console),
+            #[cfg(feature = "network-ne2000")]
+            b"netpoll" => net::status(console),
+            #[cfg(feature = "storage-ata-pio")]
+            _ => files::command(console, command, _args),
+            #[cfg(not(feature = "storage-ata-pio"))]
+            _ => console.write(b"unknown command; type help\n"),
+        }
     }
 }
 
-fn equals(left: &[u8], right: &[u8]) -> bool {
-    left.eq_ignore_ascii_case(right)
+fn controller_write(port: u16, value: u8) -> bool {
+    for _ in 0..65536 {
+        let status = unsafe { inb(0x64) };
+        if status == 0xff {
+            break;
+        }
+        if status & 2 == 0 {
+            unsafe {
+                outb(port, value);
+            }
+            return true;
+        }
+    }
+    false
 }
 
 fn poll_scancode() -> Option<u8> {
-    if unsafe { inb(0x64) } & 1 == 0 {
+    let status = unsafe { inb(0x64) };
+    if status == 0xff || status & 1 == 0 {
         return None;
     }
-    Some(unsafe { inb(0x60) })
+    let scan = unsafe { inb(0x60) };
+    (status & 0xe0 == 0).then_some(scan)
 }
 
-fn key_ascii(code: u8) -> Option<u8> {
-    Some(match code {
-        0x02 => b'1', 0x03 => b'2', 0x04 => b'3', 0x05 => b'4', 0x06 => b'5',
-        0x07 => b'6', 0x08 => b'7', 0x09 => b'8', 0x0a => b'9', 0x0b => b'0',
-        0x10 => b'q', 0x11 => b'w', 0x12 => b'e', 0x13 => b'r', 0x14 => b't',
-        0x15 => b'y', 0x16 => b'u', 0x17 => b'i', 0x18 => b'o', 0x19 => b'p',
-        0x1e => b'a', 0x1f => b's', 0x20 => b'd', 0x21 => b'f', 0x22 => b'g',
-        0x23 => b'h', 0x24 => b'j', 0x25 => b'k', 0x26 => b'l',
-        0x2c => b'z', 0x2d => b'x', 0x2e => b'c', 0x2f => b'v', 0x30 => b'b',
-        0x31 => b'n', 0x32 => b'm', 0x39 => b' ',
-        _ => return None,
-    })
+fn key_ascii(code: u8, shift: bool) -> Option<u8> {
+    // Printable US set-1 keys indexed by make code, starting at 0x02.
+    const NORMAL: &[u8] = b"1234567890-=\0\0qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+    const SHIFT: &[u8] = b"!@#$%^&*()_+\0\0QWERTYUIOP{}\0\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+    let keys = if shift { SHIFT } else { NORMAL };
+    keys.get(code.checked_sub(2)? as usize)
+        .copied()
+        .filter(|&key| key != 0)
 }
 
 fn write_decimal(console: &mut Console, value: u32) {
@@ -260,119 +480,37 @@ fn write_decimal(console: &mut Console, value: u32) {
 
 unsafe fn outb(port: u16, value: u8) {
     // SAFETY: callers use fixed legacy PC hardware ports while running at CPL0.
-    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
+    };
 }
 
 unsafe fn inb(port: u16) -> u8 {
     let value: u8;
     // SAFETY: callers read fixed legacy PC hardware ports while running at CPL0.
-    unsafe { asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
+    };
     value
 }
 
-#[allow(dead_code)] // Used by optional polling PIO device drivers.
+#[cfg(feature = "network-ne2000")]
 unsafe fn outw(port: u16, value: u16) {
-    unsafe { asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags))
+    };
 }
 
+#[cfg(feature = "network-ne2000")]
 unsafe fn inw(port: u16) -> u16 {
     let value: u16;
-    unsafe { asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags))
+    };
     value
 }
 
 #[cfg(feature = "storage-ata-pio")]
-fn disk_info(console: &mut Console) {
-    let words = unsafe { &mut *ptr::addr_of_mut!(ATA_WORDS) };
-    match ata_pio::identify(words) {
-        Ok(sectors) => {
-            console.write(b"Primary ATA master: ");
-            write_decimal(console, sectors);
-            console.write(b" LBA28 sectors\n");
-        }
-        Err(error) => {
-            console.write(b"ATA identify failed: ");
-            write_ata_error(console, error);
-            console.newline();
-        }
-    }
-}
-
-#[cfg(feature = "storage-ata-pio")]
-fn read_sector_command(console: &mut Console, digits: &[u8]) {
-    let Some(lba) = parse_decimal(digits) else {
-        console.write(b"usage: readsector LBA\n");
-        return;
-    };
-    let words = unsafe { &mut *ptr::addr_of_mut!(ATA_WORDS) };
-    match ata_pio::read_sector(lba, words) {
-        Ok(()) => {
-            console.write(b"sector ");
-            write_decimal(console, lba);
-            console.write(b" first 16 bytes: ");
-            for word in &words[..8] {
-                write_hex_byte(console, *word as u8);
-                write_hex_byte(console, (*word >> 8) as u8);
-                console.put(b' ');
-            }
-            console.newline();
-        }
-        Err(error) => {
-            console.write(b"sector read failed: ");
-            write_ata_error(console, error);
-            console.newline();
-        }
-    }
-}
-
-#[cfg(feature = "storage-ata-pio")]
-fn write_ata_error(console: &mut Console, error: ata_pio::Error) {
-    match error {
-        ata_pio::Error::NoDevice => console.write(b"no primary master"),
-        ata_pio::Error::Timeout => console.write(b"timeout"),
-        ata_pio::Error::DeviceFault => console.write(b"device fault"),
-        ata_pio::Error::DeviceError(code) => {
-            console.write(b"device error ");
-            write_hex_byte(console, code);
-        }
-        ata_pio::Error::Unsupported => console.write(b"unsupported device"),
-        ata_pio::Error::OutOfRange => console.write(b"LBA28 out of range"),
-    }
-}
-
-#[cfg(feature = "network-ne2000")]
-fn network_info(console: &mut Console) {
-    match ne2000::initialize() {
-        Ok(mac) => {
-            console.write(b"NE2000 at 0x300, MAC ");
-            for byte in mac {
-                write_hex_byte(console, byte);
-                console.put(b':');
-            }
-            console.backspace();
-            console.newline();
-        }
-        Err(_) => console.write(b"NE2000 not found or init failed\n"),
-    }
-}
-
-#[cfg(feature = "network-ne2000")]
-fn network_poll(console: &mut Console) {
-    let frame = unsafe { &mut *ptr::addr_of_mut!(NETWORK_FRAME) };
-    match ne2000::receive_frame(frame) {
-        Ok(Some(length)) => {
-            console.write(b"received Ethernet frame: ");
-            write_decimal(console, length as u32);
-            console.write(b" bytes, type ");
-            write_hex_byte(console, frame[12]);
-            write_hex_byte(console, frame[13]);
-            console.newline();
-        }
-        Ok(None) => console.write(b"receive ring empty\n"),
-        Err(_) => console.write(b"NE2000 receive error\n"),
-    }
-}
-
 fn parse_decimal(bytes: &[u8]) -> Option<u32> {
     if bytes.is_empty() {
         return None;
@@ -387,6 +525,7 @@ fn parse_decimal(bytes: &[u8]) -> Option<u32> {
     Some(value)
 }
 
+#[cfg(any(feature = "network-ne2000", feature = "storage-ata-pio"))]
 fn write_hex_byte(console: &mut Console, value: u8) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     console.put(HEX[(value >> 4) as usize]);
@@ -396,12 +535,15 @@ fn write_hex_byte(console: &mut Console, value: u8) {
 #[unsafe(no_mangle)]
 pub extern "C" fn tiny_exception(vector: u32, error: u32) -> ! {
     unsafe { asm!("cli", options(nomem, nostack)) };
-    let mut console = Console { column: 0, row: 0 };
+    let mut console = Console {
+        vga: true,
+        ..Console::default()
+    };
     console.write(b"FATAL CPU EXCEPTION ");
     write_decimal(&mut console, vector);
     console.write(b" error ");
     write_decimal(&mut console, error);
-    console.newline();
+    console.put(b'\n');
     halt_forever()
 }
 
@@ -414,9 +556,10 @@ fn halt_forever() -> ! {
 #[panic_handler]
 fn panic(_info: &PanicInfo<'_>) -> ! {
     unsafe { asm!("cli", options(nomem, nostack)) };
-    let mut console = Console { column: 0, row: 0 };
+    let mut console = Console {
+        vga: true,
+        ..Console::default()
+    };
     console.write(b"KERNEL PANIC\n");
-    loop {
-        unsafe { asm!("cli; hlt", options(nomem, nostack)) };
-    }
+    halt_forever()
 }

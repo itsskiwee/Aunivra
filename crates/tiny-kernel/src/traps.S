@@ -54,9 +54,15 @@ ISR_ERR 30
 ISR_NOERR 31
 
 tiny_exception_common:
-    pusha
-    movl 32(%esp), %eax
-    movl 36(%esp), %edx
+.if {programs}
+    testb $3, 12(%esp) /* vector, error, eip, cs */
+    jnz task_fault
+.endif
+    cld
+    popl %eax
+    popl %edx
+    andl $-16, %esp
+    subl $8, %esp
     pushl %edx
     pushl %eax
     call tiny_exception
@@ -68,20 +74,27 @@ tiny_exception_common:
 .section .rodata
 .align 4
 tiny_exception_table:
-.long tiny_isr_0, tiny_isr_1, tiny_isr_2, tiny_isr_3
-.long tiny_isr_4, tiny_isr_5, tiny_isr_6, tiny_isr_7
-.long tiny_isr_8, tiny_isr_9, tiny_isr_10, tiny_isr_11
-.long tiny_isr_12, tiny_isr_13, tiny_isr_14, tiny_isr_15
-.long tiny_isr_16, tiny_isr_17, tiny_isr_18, tiny_isr_19
-.long tiny_isr_20, tiny_isr_21, tiny_isr_22, tiny_isr_23
-.long tiny_isr_24, tiny_isr_25, tiny_isr_26, tiny_isr_27
-.long tiny_isr_28, tiny_isr_29, tiny_isr_30, tiny_isr_31
+/* The linker keeps every handler below 0x7000. */
+.word tiny_isr_0, tiny_isr_1, tiny_isr_2, tiny_isr_3
+.word tiny_isr_4, tiny_isr_5, tiny_isr_6, tiny_isr_7
+.word tiny_isr_8, tiny_isr_9, tiny_isr_10, tiny_isr_11
+.word tiny_isr_12, tiny_isr_13, tiny_isr_14, tiny_isr_15
+.word tiny_isr_16, tiny_isr_17, tiny_isr_18, tiny_isr_19
+.word tiny_isr_20, tiny_isr_21, tiny_isr_22, tiny_isr_23
+.word tiny_isr_24, tiny_isr_25, tiny_isr_26, tiny_isr_27
+.word tiny_isr_28, tiny_isr_29, tiny_isr_30, tiny_isr_31
 
 .section .text
 tiny_timer_irq:
-    pusha
-    incl TINY_TICKS
+    pushl %eax
+    incl %ss:TINY_TICKS
     movb $0x20, %al
     outb %al, $0x20
-    popa
-    iret
+    popl %eax
+.if {programs}
+    testb $3, 4(%esp)
+    jnz task_tick
+.endif
+    .global tiny_spurious
+tiny_spurious:
+    iretl

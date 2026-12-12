@@ -1,14 +1,12 @@
 //! Polling ISA NE2000/DP8390 Ethernet driver at the conventional 0x300 base.
 //! Receive packets remain in the NIC ring until copied into a caller buffer.
 
-use core::ptr;
-
 use crate::{inb, inw, outb, outw};
 
 const BASE: u16 = 0x300;
-const DATA: u16 = BASE;
+const DATA: u16 = BASE + 0x10;
 const RESET: u16 = BASE + 0x1f;
-const COMMAND: u16 = BASE + 0x00;
+const COMMAND: u16 = BASE;
 const TX_START: u8 = 0x40;
 const RX_START: u8 = 0x46;
 const RX_STOP: u8 = 0x80;
@@ -24,8 +22,6 @@ pub enum Error {
     CorruptRing,
     Hardware,
 }
-
-static mut INITIALIZED: bool = false;
 
 pub fn initialize() -> Result<[u8; 6], Error> {
     unsafe {
@@ -80,27 +76,17 @@ pub fn initialize() -> Result<[u8; 6], Error> {
         outb(COMMAND, 0x22); // start, page 0
         outb(BASE + 0x0d, 0); // normal transmit mode
         outb(BASE + 0x0c, 0x04); // accept broadcast; filter other traffic
-        ptr::write_volatile(ptr::addr_of_mut!(INITIALIZED), true);
         Ok(mac)
     }
 }
 
-#[allow(dead_code)] // Raw Ethernet transmit API for the network layer.
 pub fn send_frame(frame: &[u8]) -> Result<(), Error> {
-    if !is_initialized() {
-        return Err(Error::NotFound);
-    }
     if frame.len() < 14 || frame.len() > MAX_FRAME {
         return Err(Error::InvalidFrame);
     }
     let transmit_len = frame.len().max(MIN_FRAME);
     unsafe {
-        outb(COMMAND, 0x22);
-        outb(BASE + 8, TX_START);
-        outb(BASE + 9, 0);
-        outb(BASE + 0x0a, transmit_len as u8);
-        outb(BASE + 0x0b, (transmit_len >> 8) as u8);
-        outb(COMMAND, 0x12); // start, remote DMA write
+        dma(u16::from(TX_START) << 8, transmit_len, 0x12);
 
         let mut index = 0;
         while index < transmit_len {
@@ -122,7 +108,11 @@ pub fn send_frame(frame: &[u8]) -> Result<(), Error> {
             let status = inb(BASE + 7);
             if status & 0x0a != 0 {
                 outb(BASE + 7, status & 0x0a);
-                return if status & 0x08 == 0 { Ok(()) } else { Err(Error::Hardware) };
+                return if status & 0x08 == 0 {
+                    Ok(())
+                } else {
+                    Err(Error::Hardware)
+                };
             }
             if remaining == 0 {
                 return Err(Error::Timeout);
@@ -134,17 +124,12 @@ pub fn send_frame(frame: &[u8]) -> Result<(), Error> {
 
 /// Copy one received Ethernet frame. Returns `Ok(None)` when the ring is empty.
 pub fn receive_frame(buffer: &mut [u8; MAX_FRAME]) -> Result<Option<usize>, Error> {
-    if !is_initialized() {
-        return Err(Error::NotFound);
-    }
     unsafe {
         outb(COMMAND, 0x62); // start, page 1
         let current = inb(BASE + 7);
         outb(COMMAND, 0x22); // start, page 0
         let boundary = inb(BASE + 3);
-        if !(RX_START..RX_STOP).contains(&current)
-            || !(RX_START..RX_STOP).contains(&boundary)
-        {
+        if !(RX_START..RX_STOP).contains(&current) || !(RX_START..RX_STOP).contains(&boundary) {
             reset_receive_ring();
             return Err(Error::CorruptRing);
         }
@@ -162,13 +147,18 @@ pub fn receive_frame(buffer: &mut [u8; MAX_FRAME]) -> Result<Option<usize>, Erro
             return Err(Error::CorruptRing);
         }
         let frame_len = count - 4;
-        if !(RX_START..RX_STOP).contains(&next_page)
+        if next_page == page
+            || !(RX_START..RX_STOP).contains(&next_page)
             || !(MIN_FRAME..=MAX_FRAME).contains(&frame_len)
         {
             reset_receive_ring();
             return Err(Error::CorruptRing);
         }
-        let new_boundary = if next_page == RX_START { RX_STOP - 1 } else { next_page - 1 };
+        let new_boundary = if next_page == RX_START {
+            RX_STOP - 1
+        } else {
+            next_page - 1
+        };
         if header[0] & 0x01 == 0 {
             outb(BASE + 3, new_boundary);
             return Err(Error::Hardware);
@@ -179,12 +169,12 @@ pub fn receive_frame(buffer: &mut [u8; MAX_FRAME]) -> Result<Option<usize>, Erro
     }
 }
 
-fn is_initialized() -> bool {
-    unsafe { ptr::read_volatile(ptr::addr_of!(INITIALIZED)) }
-}
-
 fn ring_next(page: u8) -> u8 {
-    if page + 1 >= RX_STOP { RX_START } else { page + 1 }
+    if page + 1 >= RX_STOP {
+        RX_START
+    } else {
+        page + 1
+    }
 }
 
 fn read_ring(mut address: u16, mut bytes: &mut [u8]) -> Result<(), Error> {
@@ -202,16 +192,8 @@ fn read_ring(mut address: u16, mut bytes: &mut [u8]) -> Result<(), Error> {
 }
 
 fn remote_read(address: u16, bytes: &mut [u8]) -> Result<(), Error> {
-    if bytes.len() > u16::MAX as usize {
-        return Err(Error::InvalidFrame);
-    }
     unsafe {
-        outb(COMMAND, 0x22);
-        outb(BASE + 8, address as u8);
-        outb(BASE + 9, (address >> 8) as u8);
-        outb(BASE + 0x0a, bytes.len() as u8);
-        outb(BASE + 0x0b, (bytes.len() >> 8) as u8);
-        outb(COMMAND, 0x0a); // start, remote DMA read
+        dma(address, bytes.len(), 0x0a);
         let mut index = 0;
         while index < bytes.len() {
             let word = inw(DATA).to_le_bytes();
@@ -222,6 +204,19 @@ fn remote_read(address: u16, bytes: &mut [u8]) -> Result<(), Error> {
             index += 2;
         }
         wait_remote_dma()
+    }
+}
+
+// Remote DMA moves words between the NIC port and its own packet RAM.
+fn dma(address: u16, length: usize, command: u8) {
+    let count = length.next_multiple_of(2);
+    unsafe {
+        outb(COMMAND, 0x22);
+        outb(BASE + 8, address as u8);
+        outb(BASE + 9, (address >> 8) as u8);
+        outb(BASE + 0x0a, count as u8);
+        outb(BASE + 0x0b, (count >> 8) as u8);
+        outb(COMMAND, command);
     }
 }
 

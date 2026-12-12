@@ -19,7 +19,7 @@ pub fn initialize() {
         super::outb(0x21, 0xfe);
         super::outb(0xa1, 0xff);
 
-        // PIT channel 0 at 100 Hz; this supplies uptime and preemption ticks.
+        // PIT channel 0 at 100 Hz; this supplies uptime and foreground I/O wakeups.
         let divisor: u16 = 11_932;
         super::outb(0x43, 0x36);
         super::outb(0x40, divisor as u8);

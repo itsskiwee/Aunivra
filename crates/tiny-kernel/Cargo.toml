@@ -6,8 +6,12 @@ license.workspace = true
 
 [features]
 default = []
+programs = ["storage-ata-pio"]
+init = ["programs"]
+expanded = ["programs", "network-ne2000", "audio-pc-speaker"]
 audio-pc-speaker = []
-storage-ata-pio = []
+storage-ata-pio = ["dep:aunivra-tiny-abi"]
 network-ne2000 = []
 
 [dependencies]
+aunivra-tiny-abi = { path = "../tiny-abi", optional = true }

@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+const _: &str = include_str!("../linker.ld");
+
 core::arch::global_asm!(
     ".equ TEST_E820_RECORDS, {records}",
     include_str!("../bios.S"),

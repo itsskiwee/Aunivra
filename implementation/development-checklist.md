@@ -1,5 +1,7 @@
 # Aunivra development checklist
 
+> Historical checkout audit. The default build and GUI requirements have changed. See the [current build instructions](../README.md) and [memory map](kernel-feature-roadmap.md).
+
 Audit date: 2026-11-30. This is the working startup and feature-gap list for the
 fresh checkout. Keep it aligned with the milestone records as work lands.
 
