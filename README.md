@@ -83,4 +83,8 @@ Feature builds write the expanded pair. Use `.\scripts\build-tiny.ps1` for just 
 
 The earlier BIOS and UEFI implementations remain separate. They render terminal text using a framebuffer and require MiB of RAM. Use `.\scripts\build-hybrid.ps1` for the combined disk, `.\scripts\build-bios.ps1` for BIOS or `.\scripts\build.ps1 -Full` for the x86-64 kernel and UEFI loader. The [earlier design record](implementation/README.md) covers those architectures.
 
+The [x86-64 system goals](implementation/x86-64-system-goals.md) record the
+general-purpose capability target, hardware compatibility plan and implementation
+order. The low-memory i686 build remains a separate profile.
+
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
