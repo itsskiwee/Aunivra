@@ -13,6 +13,8 @@ use core::{fmt::Write, panic::PanicInfo};
 
 mod acpi;
 mod boot_files;
+#[cfg(target_arch = "x86_64")]
+mod boot_config;
 mod cpu;
 #[cfg(target_arch = "x86_64")]
 mod descriptors;
@@ -64,6 +66,8 @@ mod security_audit;
 mod verified_programs;
 #[cfg(target_arch = "x86_64")]
 mod startup;
+#[cfg(target_arch = "x86_64")]
+mod trace;
 mod sync;
 #[cfg(target_arch = "x86_64")]
 mod vfs;
@@ -190,21 +194,28 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     }
     storage::initialize(root_physical, &mut *PAGE_ALLOCATOR.lock());
     #[cfg(target_arch = "x86_64")]
-    let user_image = boot_files::load_init(info);
+    let boot_config = boot_config::read();
+    #[cfg(target_arch = "x86_64")]
+    let user_image = if boot_config.recovery { None } else { boot_files::load_init(info, boot_config.init_path()) };
     #[cfg(all(target_arch = "x86_64", feature = "verified-boot"))]
     if user_image.is_none() {
         serial_line("AUNIVRA: VERIFIED_INIT_REQUIRED");
         halt();
     }
     #[cfg(target_arch = "x86_64")]
-    if user_image.is_some() {
+    if boot_config.recovery {
+        serial_line("AUNIVRA: BOOT_RECOVERY");
+    } else if user_image.is_some() {
         serial_line("AUNIVRA: USER_FILE_LOADED");
     } else {
         serial_line("AUNIVRA: USER_FILE_UNAVAILABLE");
+        serial_line("AUNIVRA: BOOT_RECOVERY");
     }
     let apic = if info.acpi_rsdp_physical != 0 {
         firmware_mapping::Window::install(root_physical).and_then(|mut window| {
             if let Some((madt, hpet)) = acpi::discover(&mut window, regions, info.acpi_rsdp_physical) {
+                let _ = writeln!(SerialWriter, "AUNIVRA: CPU_INVENTORY enabled_processors={} active_processors=1 truncated={}",
+                    madt.enabled_processors, u8::from(madt.processors_truncated));
                 #[cfg(target_arch = "x86_64")]
                 if hpet.is_some_and(|address| hpet::initialize(&mut window, address)) {
                     serial_line("AUNIVRA: HPET_READY");
@@ -387,6 +398,7 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     if let Some(image) = user_image {
         if !process::run(image, root_physical) {
             serial_line("AUNIVRA: USER_PROCESS_FAILED");
+            serial_line("AUNIVRA: BOOT_RECOVERY");
         }
         if process::take_interrupted() {
             graphics::print(format_args!("^C: process interrupted\n"));
@@ -398,6 +410,7 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     }
     let mut shell = shell::Shell::new();
     shell.start();
+    serial_line("AUNIVRA: KERNEL_SHELL_READY");
     #[cfg(feature = "test-input")]
     input::inject_test_samples();
     let mut reported_ticks = timer::ticks();

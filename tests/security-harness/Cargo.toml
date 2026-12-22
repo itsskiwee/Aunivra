@@ -4,4 +4,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[dependencies]
+aunivra-boot-protocol = { path = "../../crates/boot-protocol" }
+
 [workspace]

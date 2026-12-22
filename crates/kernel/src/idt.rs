@@ -152,6 +152,8 @@ static PENDING_NMIS: AtomicU32 = AtomicU32::new(0);
 
 #[unsafe(no_mangle)]
 extern "C" fn nmi_irq() {
+    #[cfg(target_arch = "x86_64")]
+    crate::trace::interrupt(3);
     PENDING_NMIS.fetch_add(1, Ordering::Relaxed);
 }
 

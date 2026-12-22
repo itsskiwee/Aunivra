@@ -20,9 +20,10 @@ def check_fixture(vm, mode):
     log = vm.wait(lambda: "AUNIVRA: GRAPHICS_PRIMITIVES_OK" in vm.serial() and vm.serial())
     assert "AUNIVRA: GRAPHICS_FORMATS_OK" in log
     assert "AUNIVRA: GRAPHICS_MEMORY buffer=0x0000000000300000 pages=0x0000000000000300" in log
+    check_boot.wait_glyph(vm, f"graphics-fixture-{mode}", 0, check_boot.prompt_row(mode), "/")
     screen = vm.screenshot(f"graphics-fixture-{mode}")
     assert screen[:2] == (1024, 768), screen[:2]
-    check_boot.glyph(screen, 0, 4, "/")
+    check_boot.glyph(screen, 0, check_boot.prompt_row(mode), "/")
     for point, color in (
         ((900, 0), (255, 0, 0)),
         ((931, 15), (255, 0, 0)),

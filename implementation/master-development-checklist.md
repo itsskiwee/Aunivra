@@ -16,8 +16,8 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [x] Legacy PIC fallback
 - [ ] Multiboot2 compatibility (optional)
 - [x] UEFI Secure Boot support
-- [ ] Boot configuration interface
-- [ ] Boot recovery mode
+- [x] Boot configuration interface
+- [x] Boot recovery mode
 - [x] Boot-time hardware inventory
 - [ ] Physical-machine boot verification
 
@@ -33,7 +33,7 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [x] x87 context preservation
 - [x] SSE context preservation
 - [x] Supported AVX context preservation
-- [ ] Comprehensive CPUID feature reporting
+- [x] Comprehensive CPUID feature reporting
 - [ ] Local APIC timer
 - [x] HPET timer support
 - [ ] Invariant TSC support
@@ -129,7 +129,7 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 
 ## 06 — Multicore processing
 
-- [ ] Discover available CPU cores
+- [x] Discover available CPU cores
 - [ ] Application processor startup
 - [ ] Per-CPU kernel stacks
 - [ ] Per-CPU GDT and TSS
@@ -165,12 +165,12 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [x] File descriptor duplication verification
 - [x] File descriptor inheritance verification
 - [x] Polling and event multiplexing
-- [ ] Vectored I/O
+- [x] Vectored I/O
 - [ ] Asynchronous I/O interface
 - [x] High-resolution time syscalls
 - [x] Resource usage syscalls
 - [ ] Comprehensive syscall error semantics
-- [ ] System call tracing
+- [x] System call tracing
 - [ ] Syscall performance optimization
 
 ## 08 — Filesystems
@@ -193,11 +193,11 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [ ] Symbolic links
 - [ ] Hard links
 - [x] File metadata and timestamps
-- [ ] Filesystem capacity reporting
+- [x] Filesystem capacity reporting
 - [ ] Filesystem quotas
-- [ ] Filesystem consistency checking
+- [x] Filesystem consistency checking
 - [ ] Crash-consistency guarantees
-- [ ] Large file support verification
+- [x] Large file support verification
 - [ ] Concurrent filesystem access testing
 
 ## 09 — Storage and block devices
@@ -275,7 +275,7 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [x] ARP
 - [x] General IPv4 stack
 - [x] IPv4 routing
-- [ ] External ICMP support
+- [x] External ICMP support
 - [x] External UDP support
 - [ ] General TCP implementation
 - [x] TCP retransmission
@@ -322,7 +322,7 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [x] Kernel stack guard verification
 - [x] Privilege escalation regression tests
 - [ ] Comprehensive permission model
-- [ ] Capability-based access controls (optional)
+- [x] Capability-based access controls (optional)
 - [x] Executable integrity verification
 - [x] Secure Boot integration
 - [ ] Speculative execution mitigation policy
@@ -373,13 +373,13 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [x] Tickless idle
 - [x] Compile-time x86-64 feature selection
 - [x] Optional x86-64 driver inclusion
-- [ ] Minimal kernel build profile
-- [ ] Bounded kernel caches
+- [x] Minimal kernel build profile
+- [x] Bounded kernel caches
 - [x] Configurable resource limits
 - [ ] Per-subsystem memory accounting
 - [ ] Zero-copy I/O
 - [ ] Reduced interrupt overhead
-- [ ] Efficient context switching benchmarks
+- [x] Efficient context switching benchmarks
 - [ ] Reduced syscall overhead
 - [ ] Memory fragmentation optimization
 - [ ] CPU frequency scaling
@@ -387,8 +387,8 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [ ] Thermal management
 - [ ] Optional compressed memory evaluation
 - [ ] Optional driver loading architecture
-- [ ] Low-memory stress testing
-- [ ] Kernel binary size regression checks
+- [x] Low-memory stress testing
+- [x] Kernel binary size regression checks
 - [ ] Idle RAM regression checks
 - [ ] Idle CPU regression checks
 - [ ] Boot-time regression checks
@@ -401,7 +401,7 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [x] Supported SIMD context preservation
 - [x] Large model memory mappings
 - [x] File-backed model weight loading
-- [ ] Read-only shared model weights
+- [x] Read-only shared model weights
 - [ ] SIMD-aware scheduling
 - [ ] CPU affinity for compute workers
 - [ ] NUMA-aware compute memory allocation
@@ -462,14 +462,14 @@ Original item wording is preserved. See [verification evidence](checklist-eviden
 - [ ] General kernel memory leak detection
 - [x] Per-process diagnostics
 - [x] CPU utilization accounting
-- [ ] Kernel tracing
-- [ ] Scheduler event tracing
-- [ ] Interrupt statistics
+- [x] Kernel tracing
+- [x] Scheduler event tracing
+- [x] Interrupt statistics
 - [ ] Storage error statistics
-- [ ] Network diagnostics
+- [x] Network diagnostics
 - [ ] Watchdog support
 - [ ] Fault injection across subsystems
-- [ ] Property-based allocator tests
+- [x] Property-based allocator tests
 - [x] Concurrency stress testing
 - [ ] Continuous integration test matrix
 - [ ] 24-hour endurance testing

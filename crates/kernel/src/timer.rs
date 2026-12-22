@@ -62,6 +62,8 @@ pub fn initialize() {
 
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn timer_irq() {
+    #[cfg(target_arch = "x86_64")]
+    crate::trace::interrupt(0);
     // SAFETY: IRQ gates clear IF and the boot CPU is the sole tick writer.
     unsafe {
         TICKS = TICKS.wrapping_add(1);

@@ -148,6 +148,11 @@ fn check(condition: bool) {
     }
 }
 
+fn check_named(condition: bool, name: &[u8]) {
+    if !condition { sdk::write(name); }
+    check(condition);
+}
+
 fn memory_test() {
     const PAGE: usize = 4096;
     check(sdk::abi_version() == 1);
@@ -301,6 +306,35 @@ fn pipe_test() {
     check(sdk::close(write));
 }
 
+fn vectored_io_test() {
+    let path = b"/tmp/vector-test";
+    let fd = sdk::open(path, sdk::READ | sdk::WRITE | sdk::CREATE | sdk::EXCLUSIVE, 0o600);
+    check(fd != sdk::ERROR);
+    check(sdk::write_vectored(fd, &[b"ab", b"", b"cdef"]) == 6);
+    let invalid = [b"x".as_ptr() as u64, 1, 0, 1];
+    check(unsafe { sdk::syscall(96, fd, invalid.as_ptr() as u64, 2, 0).0 } == sdk::ERROR);
+    check(sdk::seek(fd, 0));
+    let (mut a, mut b) = ([0u8; 2], [0u8; 4]);
+    check(sdk::read_vectored(fd, &mut [&mut a, &mut b]) == 6 && &a == b"ab" && &b == b"cdef");
+    check(sdk::close(fd) && sdk::remove(path, false));
+
+    let (read, write) = sdk::pipe().unwrap();
+    let child = sdk::fork();
+    check(child != sdk::ERROR);
+    if child == 0 {
+        check(sdk::close(read));
+        sdk::sleep(2);
+        check(sdk::write_vectored(write, &[b"abc", b"def"]) == 6);
+        check(sdk::close(write));
+        sdk::exit(0);
+    }
+    check(sdk::close(write));
+    let (mut first, mut rest) = ([0u8; 2], [0u8; 4]);
+    check(sdk::read_vectored(read, &mut [&mut first, &mut rest]) == 2 && &first == b"ab");
+    check(sdk::read_vectored(read, &mut [&mut rest]) == 4 && &rest == b"cdef");
+    check(sdk::close(read) && sdk::wait(child) == 0);
+}
+
 fn protection_test() {
     const PAGE: usize = 4096;
     let p = sdk::map(3 * PAGE, true).unwrap_or_else(|| {
@@ -439,6 +473,14 @@ fn file_mapping_test() {
         check(false);
         core::ptr::null_mut()
     });
+    let shared_weights = sdk::map_file_shared(model, 0, MODEL_BYTES).unwrap();
+    let shared_tail = sdk::map_file_shared(model, MODEL_BYTES - PAGE, PAGE).unwrap();
+    unsafe {
+        check(shared_weights.read_volatile() == 0);
+        check(shared_weights.add(MODEL_BYTES - 1).read_volatile() == 0x5a);
+        check(shared_tail.add(PAGE - 1).read_volatile() == 0x5a);
+    }
+    check(sdk::unmap(shared_weights, MODEL_BYTES) && sdk::unmap(shared_tail, PAGE));
     check(sdk::close(model) && sdk::remove(model_path, false));
     unsafe {
         check(weights.read_volatile() == 0);
@@ -447,10 +489,39 @@ fn file_mapping_test() {
     check(sdk::unmap(weights, MODEL_BYTES));
 }
 
+fn shared_file_mapping_test() {
+    const PAGE: usize = 4096;
+    let path = b"/tmp/shared-weights-test";
+    let fd = sdk::open(path, sdk::READ | sdk::WRITE | sdk::CREATE | sdk::EXCLUSIVE, 0o600);
+    check(fd != sdk::ERROR);
+    check(sdk::write_fd(fd, b"weights") == 7);
+    let before = sdk::shared_file_statistics().unwrap();
+    let first = sdk::map_file_shared(fd, 0, PAGE).unwrap();
+    let second = sdk::map_file_shared(fd, 0, PAGE).unwrap();
+    unsafe { check(first.read_volatile() == b'w') };
+    let populated = sdk::shared_file_statistics().unwrap();
+    unsafe { check(second.read_volatile() == b'w') };
+    let reused = sdk::shared_file_statistics().unwrap();
+    check(populated[0] == before[0] + 1 && reused[0] == populated[0] && reused[1] == populated[1] + 1);
+    check(!sdk::protect(first, PAGE, sdk::PROT_READ | sdk::PROT_WRITE));
+    check(sdk::seek(fd, 0) && sdk::write_fd(fd, b"new") == 3);
+    let newer = sdk::map_file_shared(fd, 0, PAGE).unwrap();
+    unsafe { check(newer.read_volatile() == b'n' && first.read_volatile() == b'w') };
+    check(sdk::unmap(first, PAGE));
+    unsafe { check(second.read_volatile() == b'w') };
+    check(sdk::unmap(second, PAGE) && sdk::unmap(newer, PAGE));
+    check(sdk::shared_file_statistics().unwrap()[0] == before[0]);
+    check(sdk::close(fd) && sdk::remove(path, false));
+}
+
 fn filesystem_test() {
     let dir = b"/tmp/scheduler-test";
     let path = b"/tmp/scheduler-test/data";
     check(sdk::user_id() == 0);
+    check_named(sdk::check_filesystem(), b"FS_INITIAL_CONSISTENCY_FAIL\n");
+    let before = sdk::filesystem_capacity(b"/").unwrap_or_else(|| { check(false); [0; 4] });
+    check_named(before[0] == 64 << 20 && before[2] == 1024, b"FS_CAPACITY_FAIL\n");
+    check(sdk::filesystem_capacity(b"/missing-capacity").is_none());
     check(sdk::mkdir(dir, 0o755));
     let fd = sdk::open(
         path,
@@ -465,6 +536,9 @@ fn filesystem_test() {
     check(sdk::unix_ns().is_some_and(|now| now >= created.created) && created.created != 0);
     sdk::sleep(2);
     check(sdk::write_fd(fd, b"abcdef") == 6);
+    let allocated = sdk::filesystem_capacity(dir).unwrap_or_else(|| { check(false); [0; 4] });
+    check_named(allocated[1] == before[1] + 6 && allocated[3] == before[3] + 2, b"FS_ALLOCATION_FAIL\n");
+    check_named(sdk::check_filesystem(), b"FS_OPEN_CONSISTENCY_FAIL\n");
     check(sdk::seek(fd, 3));
     let copy = sdk::duplicate(fd, None);
     check(copy != sdk::ERROR);
@@ -528,7 +602,11 @@ fn filesystem_test() {
         sdk::FileTimes::default()
     });
     check(changed.changed >= used.changed && changed.modified == used.modified);
+    let before_unlink = sdk::filesystem_capacity(dir).unwrap_or_else(|| { check(false); [0; 4] });
     check(sdk::remove(path, false));
+    check_named(sdk::check_filesystem(), b"FS_UNLINK_CONSISTENCY_FAIL\n");
+    let unlinked = sdk::filesystem_capacity(dir).unwrap_or_else(|| { check(false); [0; 4] });
+    check_named(unlinked[1] == before_unlink[1] && unlinked[3] == before_unlink[3], b"FS_UNLINK_CAPACITY_FAIL\n");
     check(sdk::stat(path).is_none());
     check(sdk::file_times(path).is_none());
     check(sdk::seek(fd, 0));
@@ -537,6 +615,7 @@ fn filesystem_test() {
     check(sdk::remove(b"/tmp/visible", false));
     check(sdk::remove(b"/tmp/scheduler-test/private", true));
     check(sdk::remove(dir, true));
+    check_named(sdk::check_filesystem() && sdk::filesystem_capacity(b"/") == Some(before), b"FS_FINAL_CHECK_FAIL\n");
 }
 
 fn executable_permissions_test() {
@@ -660,6 +739,28 @@ fn network_test() {
     check(sdk::shutdown_tcp(connection) && sdk::close(connection) && sdk::close(listener));
 }
 
+fn trace_test() {
+    let before = sdk::interrupt_statistics().unwrap();
+    sdk::sleep(2);
+    let after = sdk::interrupt_statistics().unwrap();
+    check(after[0] > before[0]);
+    check(!sdk::configure_trace(4));
+    check(sdk::configure_trace(sdk::TRACE_SYSCALL | sdk::TRACE_DISPATCH));
+    check(sdk::abi_version() == 1);
+    sdk::yield_now();
+    check(sdk::configure_trace(0));
+    let mut sequence = 0;
+    let mut syscall_seen = false;
+    let mut dispatch_seen = false;
+    while let Some(event) = sdk::trace_event(sequence).unwrap() {
+        check(event.sequence >= sequence && event.pid == sdk::process_id());
+        syscall_seen |= event.kind == sdk::TRACE_SYSCALL && event.value == 30;
+        dispatch_seen |= event.kind == sdk::TRACE_DISPATCH;
+        sequence = event.sequence + 1;
+    }
+    check(syscall_seen && dispatch_seen);
+}
+
 fn security_test() {
     let features = sdk::security_features();
     check(features & !127 == 0);
@@ -681,7 +782,9 @@ fn security_test() {
         check(original & (sdk::CAP_IDENTITY | sdk::CAP_AUDIT) != 0);
         check(sdk::restrict_capabilities(0));
         check(!sdk::restrict_capabilities(original));
+        check(!sdk::check_filesystem());
         check(sdk::security_event(0).is_err());
+        check(!sdk::configure_trace(0) && sdk::trace_event(0).is_err());
         check(!sdk::set_user_id(1000));
         check(!sdk::restrict_syscalls(0, 0));
         check(sdk::restrict_syscalls(u64::MAX & !(1 << 30), u64::MAX));
@@ -826,9 +929,12 @@ extern "C" fn _start() -> ! {
     protection_test();
     poll_test();
     pipe_test();
+    vectored_io_test();
     filesystem_test();
     executable_permissions_test();
     file_mapping_test();
+    shared_file_mapping_test();
+    trace_test();
     network_test();
     security_test();
     pci_test();

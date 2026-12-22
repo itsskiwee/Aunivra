@@ -28,6 +28,10 @@ name = "scheduler-pressure"
 path = "src/pressure.rs"
 
 [[bin]]
+name = "scheduler-low-memory"
+path = "src/low_memory.rs"
+
+[[bin]]
 name = "scheduler-fault"
 path = "src/fault.rs"
 

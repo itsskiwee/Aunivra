@@ -42,6 +42,55 @@ pub fn map_file(fd: u64, offset: usize, length: usize) -> Option<*mut u8> {
     (address != ERROR).then_some(address as *mut u8)
 }
 
+/// Map an immutable file version with demand-paged physical backing shared
+/// across independent mappings. Writable protection is prohibited.
+pub fn map_file_shared(fd: u64, offset: usize, length: usize) -> Option<*mut u8> {
+    let address = unsafe { syscall(88, fd, offset as u64, length as u64, 0).0 };
+    (address != ERROR).then_some(address as *mut u8)
+}
+
+/// Live shared file pages and cumulative cache hits.
+pub fn shared_file_statistics() -> Option<[u64; 2]> {
+    let mut values = [0u64; 2];
+    let result = unsafe { syscall(89, values.as_mut_ptr() as u64, 0, 0, 0).0 };
+    (result == 0).then_some(values)
+}
+
+pub const TRACE_SYSCALL: u64 = 1;
+pub const TRACE_DISPATCH: u64 = 2;
+
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct TraceEvent {
+    pub sequence: u64,
+    pub tick: u64,
+    pub kind: u64,
+    pub pid: u64,
+    pub value: u64,
+}
+
+/// Privileged. A nonzero mask starts a new trace. Zero stops it and preserves records.
+pub fn configure_trace(mask: u64) -> bool {
+    unsafe { syscall(90, mask, 0, 0, 0).0 == 0 }
+}
+
+/// Read the next retained trace record at or after a sequence, as privileged root.
+pub fn trace_event(sequence: u64) -> Result<Option<TraceEvent>, u64> {
+    let mut event = TraceEvent::default();
+    match unsafe { syscall(91, sequence, &mut event as *mut _ as u64, 0, 0).0 } {
+        ERROR => Err(ERROR),
+        0 => Ok(None),
+        _ => Ok(Some(event)),
+    }
+}
+
+/// Cumulative timer, keyboard, mouse and NMI interrupt counts.
+pub fn interrupt_statistics() -> Option<[u64; 4]> {
+    let mut values = [0u64; 4];
+    let result = unsafe { syscall(92, values.as_mut_ptr() as u64, 0, 0, 0).0 };
+    (result == 0).then_some(values)
+}
+
 /// Release a page-aligned anonymous reservation or part of one.
 pub fn unmap(address: *mut u8, length: usize) -> bool {
     unsafe { syscall(32, address as u64, length as u64, 0, 0).0 == 0 }
@@ -241,6 +290,30 @@ pub fn write_fd(fd: u64, bytes: &[u8]) -> u64 {
     unsafe { syscall(35, fd, bytes.as_ptr() as u64, bytes.len() as u64, 0).0 }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IoVector { address: u64, length: u64 }
+
+/// Read into up to 16 buffers of at most 1024 bytes each. A short read is possible.
+pub fn read_vectored(fd: u64, buffers: &mut [&mut [u8]]) -> u64 {
+    if buffers.len() > 16 || buffers.iter().any(|b| b.len() > 1024) { return ERROR; }
+    let mut vectors = [IoVector { address: 0, length: 0 }; 16];
+    for (vector, buffer) in vectors.iter_mut().zip(buffers.iter_mut()) {
+        *vector = IoVector { address: buffer.as_mut_ptr() as u64, length: buffer.len() as u64 };
+    }
+    unsafe { syscall(95, fd, vectors.as_ptr() as u64, buffers.len() as u64, 0).0 }
+}
+
+/// Write from up to 16 buffers of at most 1024 bytes each. A short write is possible.
+pub fn write_vectored(fd: u64, buffers: &[&[u8]]) -> u64 {
+    if buffers.len() > 16 || buffers.iter().any(|b| b.len() > 1024) { return ERROR; }
+    let mut vectors = [IoVector { address: 0, length: 0 }; 16];
+    for (vector, buffer) in vectors.iter_mut().zip(buffers.iter()) {
+        *vector = IoVector { address: buffer.as_ptr() as u64, length: buffer.len() as u64 };
+    }
+    unsafe { syscall(96, fd, vectors.as_ptr() as u64, buffers.len() as u64, 0).0 }
+}
+
 pub fn pipe() -> Option<(u64, u64)> {
     let mut ends = [0u64; 2];
     let result = unsafe { syscall(36, ends.as_mut_ptr() as u64, 0, 0, 0).0 };
@@ -316,6 +389,19 @@ pub struct FileStat {
     pub kind: u64,
     pub owner: u64,
 }
+/// Return total and used VFS bytes, then total and used node slots.
+/// The shared pool includes files kept open after unlink.
+pub fn filesystem_capacity(path: &[u8]) -> Option<[u64; 4]> {
+    let mut capacity = [0u64; 4];
+    let result = unsafe { syscall(97, path.as_ptr() as u64, path.len() as u64, capacity.as_mut_ptr() as u64, 0).0 };
+    (result == 0).then_some(capacity)
+}
+
+/// Check in-memory VFS metadata. Requires root and the audit capability.
+pub fn check_filesystem() -> bool {
+    unsafe { syscall(98, 0, 0, 0, 0).0 == 0 }
+}
+
 pub fn stat(path: &[u8]) -> Option<FileStat> {
     let mut stat = FileStat::default();
     let result = unsafe {
@@ -534,6 +620,24 @@ pub fn network_statistics() -> Option<NetworkStatistics> {
     (result == 0).then_some(stats)
 }
 
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct NetworkDiagnostics {
+    pub configured: u64,
+    pub address: u64,
+    pub mask: u64,
+    pub gateway: u64,
+    pub sockets: u64,
+    pub neighbors: u64,
+    pub pending_packets: u64,
+    pub pending_pings: u64,
+}
+
+pub fn network_diagnostics() -> Option<NetworkDiagnostics> {
+    let mut info = NetworkDiagnostics::default();
+    (unsafe { syscall(99, &mut info as *mut _ as u64, 0, 0, 0).0 } == 0).then_some(info)
+}
+
 /// Create a nonblocking IPv4 datagram socket.
 pub fn udp_socket() -> u64 {
     unsafe { syscall(53, 2, 2, 0, 0).0 }
@@ -563,6 +667,20 @@ pub fn receive_from(fd: u64, bytes: &mut [u8], source: &mut Endpoint) -> u64 {
 }
 pub fn ping_loopback(address: u32) -> bool {
     unsafe { syscall(57, u64::from(address), 0, 0, 0).0 == 0 }
+}
+
+/// Send an ICMP echo request and return its round-trip time in nanoseconds.
+/// The kernel times out unanswered requests after three seconds.
+pub fn ping(address: u32) -> Option<u64> {
+    let ticket = unsafe { syscall(93, u64::from(address), 0, 0, 0).0 };
+    if ticket == ERROR { return None; }
+    loop {
+        match unsafe { syscall(94, ticket, 0, 0, 0).0 } {
+            ERROR => return None,
+            0 => sleep(1),
+            elapsed => return Some(elapsed - 1),
+        }
+    }
 }
 /// Create a nonblocking IPv4 stream socket.
 pub fn tcp_socket() -> u64 {

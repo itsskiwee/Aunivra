@@ -26,6 +26,10 @@ mod user_process;
 mod vfs;
 #[path = "../../../crates/kernel/src/net.rs"]
 mod net;
+#[path = "../../../crates/kernel/src/page_allocator.rs"]
+mod page_allocator;
+static PAGE_ALLOCATOR: sync::SpinLock<page_allocator::PageAllocator> =
+    sync::SpinLock::new(page_allocator::PageAllocator::new());
 
 #[cfg(test)]
 mod tests {

@@ -338,6 +338,8 @@ fn capture(s: u8) -> bool {
 
 #[unsafe(no_mangle)]
 extern "C" fn keyboard_irq() {
+    #[cfg(target_arch = "x86_64")]
+    crate::trace::interrupt(1);
     let _cancel = capture(status());
     interrupt_controller::eoi(1);
     #[cfg(target_arch = "x86_64")]
@@ -348,6 +350,8 @@ extern "C" fn keyboard_irq() {
 
 #[unsafe(no_mangle)]
 extern "C" fn mouse_irq() {
+    #[cfg(target_arch = "x86_64")]
+    crate::trace::interrupt(2);
     capture(status());
     interrupt_controller::eoi(12);
 }

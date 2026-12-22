@@ -497,6 +497,7 @@ impl Scheduler {
             process.ready_wait_ns = process.ready_wait_ns.saturating_add(wait);
             process.max_ready_wait_ns = process.max_ready_wait_ns.max(wait);
         }
+        crate::trace::record(crate::trace::DISPATCH, self.threads[i].process, self.threads[i].id);
         Some(self.threads[i].id)
     }
 
@@ -562,6 +563,7 @@ impl Scheduler {
         self.processes[p].space = None;
         self.processes[p].status = Some(status);
         self.processes[p].descriptors.fill(None);
+        crate::net::cancel_pings(pid);
         self.prune_pipes();
         self.prune_files();
         if pid != self.root {
@@ -1246,6 +1248,44 @@ impl Scheduler {
         });
     }
 
+    /// Transfer up to 16 vectors. A blocked first vector waits like ordinary I/O.
+    fn vectored_io(&mut self, pid: u64, tid: u64, f: Frame, write: bool) -> Option<u64> {
+        let Ok(fd) = usize::try_from(f.rdi) else { return Some(ERROR); };
+        if f.rdx > 16 || self.descriptor(pid, fd).is_none() { return Some(ERROR); }
+        let count = f.rdx as usize;
+        let mut vectors = [0u8; 16 * 16];
+        if self.read(pid, f.rsi, &mut vectors[..count * 16]).is_err() { return Some(ERROR); }
+        for vector in vectors[..count * 16].chunks_exact(16) {
+            let address = u64::from_le_bytes(vector[..8].try_into().unwrap());
+            let length = u64::from_le_bytes(vector[8..].try_into().unwrap());
+            if length > 1024 || !self.space(pid).is_some_and(|s| s.valid(address as usize, length as usize, !write)) {
+                return Some(ERROR);
+            }
+        }
+        let mut total = 0;
+        for vector in vectors[..count * 16].chunks_exact(16) {
+            let address = u64::from_le_bytes(vector[..8].try_into().unwrap());
+            let length = u64::from_le_bytes(vector[8..].try_into().unwrap()) as usize;
+            if length == 0 { continue; }
+            match self.perform_io(pid, fd, address, length, write) {
+                Some(ERROR) => return Some(if total == 0 { ERROR } else { total }),
+                Some(n) => {
+                    total += n;
+                    if n < length as u64 { break; }
+                }
+                None if total != 0 => break,
+                None => {
+                    let Some(t) = self.thread(tid) else { return Some(ERROR); };
+                    self.sequence = self.sequence.wrapping_add(1);
+                    self.threads[t].wait_order = self.sequence;
+                    self.threads[t].state = State::WaitIo { descriptor: fd, address, length, write };
+                    return None;
+                }
+            }
+        }
+        Some(total)
+    }
+
     // Process messages are bounded and restricted to a process and its direct family.
     fn send_message(&mut self, sender: u64, target: u64, address: u64, length: u64) -> u64 {
         let Some(p) = self.process(target) else {
@@ -1393,6 +1433,15 @@ impl Scheduler {
                 };
                 let bytes = unsafe {
                     core::slice::from_raw_parts(stat.as_ptr().cast::<u8>(), size_of_val(&stat))
+                };
+                self.write(pid, f.rdx, bytes).map_or(ERROR, |_| 0)
+            }
+            97 => {
+                let Some(capacity) = crate::vfs::lock().capacity(path, credentials) else {
+                    return denied(pid, f.rax);
+                };
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(capacity.as_ptr().cast::<u8>(), size_of_val(&capacity))
                 };
                 self.write(pid, f.rdx, bytes).map_or(ERROR, |_| 0)
             }
@@ -1569,6 +1618,7 @@ impl Scheduler {
         };
         let pid = self.threads[t].process;
         let Some(p) = self.process(pid) else { return false; };
+        crate::trace::record(crate::trace::SYSCALL, pid, f.rax);
         if f.rax < 128 && self.processes[p].syscall_filter[(f.rax / 64) as usize] & (1 << (f.rax % 64)) == 0 {
             crate::security_audit::record(crate::security_audit::Event::PermissionDenied, pid, f.rax);
             self.result(tid, ERROR);
@@ -1858,7 +1908,7 @@ impl Scheduler {
             }
             38 => self.duplicate(pid, f.rdi as usize, f.rsi),
             39 | 40 => self.start_program(pid, tid, f, f.rax == 40),
-            41..=49 | 74 | 79 | 80 | 82 | 83 => self.vfs_call(pid, f),
+            41..=49 | 74 | 79 | 80 | 82 | 83 | 97 => self.vfs_call(pid, f),
             50 => u64::from(!crate::persist::sync()) * ERROR,
             51 => {
                 let Some(device) = crate::pci::devices().nth(f.rdi as usize) else {
@@ -1938,7 +1988,7 @@ impl Scheduler {
                 .and_then(|space| space.protect_anonymous(f.rdi as usize, f.rsi as usize, f.rdx).ok())
                 .map_or(ERROR, |_| 0),
             77 => self.poll_descriptors(pid, f.rdi, f.rsi),
-            78 => {
+            78 | 88 => {
                 let allowed = self.process(pid).and_then(|p| {
                     let used = self.processes[p].space.as_ref()?.reserved_bytes() as u64;
                     let size = f.rdx.checked_add(4095)? & !4095;
@@ -1953,9 +2003,57 @@ impl Scheduler {
                 if !allowed {
                     ERROR
                 } else {
-                    file.and_then(|data| self.space_mut(pid)?.map_file(data, f.rsi as usize, f.rdx as usize).ok())
+                    file.and_then(|data| self.space_mut(pid)?.map_file(data, f.rsi as usize, f.rdx as usize, f.rax == 88).ok())
                         .map_or(ERROR, |address| address as u64)
                 }
+            }
+            89 => {
+                let values = crate::process_vm::shared_file_statistics();
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(&values))
+                };
+                self.write(pid, f.rdi, bytes).map_or(ERROR, |_| 0)
+            }
+            90 | 91 if self.processes[p].uid != 0 || self.processes[p].capabilities & CAP_AUDIT == 0 => {
+                denied(pid, f.rax)
+            }
+            90 => u64::from(!crate::trace::configure(f.rdi)) * ERROR,
+            91 => match crate::trace::read(f.rdi) {
+                Some(record) => {
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(record.as_ptr().cast::<u8>(), size_of_val(&record))
+                    };
+                    self.write(pid, f.rsi, bytes).map_or(ERROR, |_| record[0] + 1)
+                }
+                None => 0,
+            },
+            92 => {
+                let values = crate::trace::interrupt_statistics();
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(&values))
+                };
+                self.write(pid, f.rdi, bytes).map_or(ERROR, |_| 0)
+            }
+            93 => u32::try_from(f.rdi).ok().and_then(|ip| crate::net::begin_ping(pid, ip)).unwrap_or(ERROR),
+            94 => crate::net::poll_ping(pid, f.rdi).unwrap_or(ERROR),
+            95 | 96 => match self.vectored_io(pid, tid, f, f.rax == 96) {
+                Some(result) => result,
+                None => return false,
+            },
+            98 => {
+                if self.processes[p].uid != 0 || self.processes[p].capabilities & CAP_AUDIT == 0 {
+                    crate::security_audit::record(crate::security_audit::Event::PermissionDenied, pid, 98);
+                    ERROR
+                } else {
+                    u64::from(!crate::vfs::lock().consistent()) * ERROR
+                }
+            }
+            99 => {
+                let values = crate::net::diagnostics();
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(&values))
+                };
+                self.write(pid, f.rdi, bytes).map_or(ERROR, |_| 0)
             }
             // Read one bounded audit record. Only the kernel can modify records.
             81 => {
@@ -2205,6 +2303,7 @@ pub fn run(image: &[u8], kernel_root: u64) -> bool {
         }
     }
     RUNNING.store(false, Ordering::Release);
+    crate::trace::configure(0);
     drop(scheduler);
     crate::net::retain(|_| false);
     {

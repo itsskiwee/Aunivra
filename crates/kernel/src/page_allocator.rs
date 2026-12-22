@@ -688,3 +688,57 @@ fn region(base: u64, length: u64, kind: MemoryType) -> MemoryRegion {
         attributes: 0,
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod property_tests {
+    use super::*;
+    use alloc::{vec, vec::Vec};
+
+    fn usable(base: u64, pages: u64) -> MemoryRegion {
+        MemoryRegion { physical_base: base, length: pages * PAGE_SIZE,
+            kind: MemoryType::Usable as u32, attributes: 0 }
+    }
+
+    #[test]
+    fn randomized_allocation_matches_page_ownership() {
+        for bitmap in [false, true] {
+            let mut allocator = PageAllocator::new();
+            allocator.initialize(&[usable(0x1000, 128), usable(0x20_0000, 128)]).unwrap();
+            let mut words = vec![u64::MAX; 4];
+            if bitmap {
+                let mut map = Bitmap { words: words.as_mut_ptr(), pages: 256, free: 256, hint: 0 };
+                for index in 0..256 { map.mark(index, false); }
+                allocator.bitmap = Some(map);
+            }
+            let pages: Vec<u64> = (0..128).map(|i| 0x1000 + i * PAGE_SIZE)
+                .chain((0..128).map(|i| 0x20_0000 + i * PAGE_SIZE)).collect();
+            let mut owned = [false; 256];
+            let mut seed = 0x4712_9fab_3377_42d1u64;
+            for _ in 0..25_000 {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                let index = (seed as usize >> 8) % pages.len();
+                if seed & 1 == 0 && owned[index] {
+                    assert_eq!(allocator.free_page(pages[index]), Ok(()));
+                    owned[index] = false;
+                    assert_eq!(allocator.free_page(pages[index]), Err(Error::InvalidPage));
+                } else {
+                    let limit = if seed & 2 == 0 { 0x10_0000 } else { u64::MAX };
+                    let expected = pages.iter().enumerate().any(|(i, &p)| !owned[i] && p + PAGE_SIZE <= limit);
+                    let result = allocator.allocate_page(limit);
+                    assert_eq!(result.is_some(), expected);
+                    if let Some(page) = result {
+                        let i = pages.iter().position(|&p| p == page).unwrap();
+                        assert!(!owned[i] && page + PAGE_SIZE <= limit);
+                        owned[i] = true;
+                    }
+                }
+                let used = owned.iter().filter(|&&value| value).count() as u64 * PAGE_SIZE;
+                assert_eq!(allocator.allocated_bytes(), used);
+                assert_eq!(allocator.free_bytes(), 256 * PAGE_SIZE - used);
+                assert_eq!(allocator.free_page(0x123), Err(Error::InvalidPage));
+            }
+            drop(allocator);
+            drop(words);
+        }
+    }
+}

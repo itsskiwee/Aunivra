@@ -124,6 +124,11 @@ unsafe impl Send for FileBytes {}
 unsafe impl Sync for FileBytes {}
 
 impl FileBytes {
+    /// Stable identity for this immutable version while a handle remains alive.
+    pub fn identity(&self) -> usize {
+        self.0.as_ptr() as usize
+    }
+
     fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
         let pointer = NonNull::new(unsafe { alloc(Layout::new::<FileStorage>()) }.cast::<FileStorage>())?;
         unsafe { pointer.as_ptr().write(FileStorage { references: AtomicUsize::new(1), bytes }) };
@@ -509,6 +514,43 @@ impl Vfs {
         ])
     }
 
+    /// Capacity of the shared RAM-backed VFS pool, including open unlinked files.
+    pub fn capacity(&self, name: &[u8], uid: Credentials) -> Option<[u64; 4]> {
+        let path = self.resolve(name, uid)?;
+        self.find(path)?;
+        let used = self.nodes.iter().try_fold(0usize, |n, node| n.checked_add(node.data.len()))?;
+        Some([MAX_LINKED_BYTES as u64, used as u64, MAX_NODES as u64, self.nodes.len() as u64])
+    }
+
+    /// Check in-memory node, path and open-description invariants.
+    pub fn consistent(&self) -> bool {
+        if self.nodes.len() > MAX_NODES || self.files.len() > MAX_OPEN_FILES
+            || !Path::parse(b"/").and_then(|p| self.find(p)).is_some_and(|i| self.nodes[i].directory)
+        { return false; }
+        let mut bytes = 0usize;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.id == 0 || node.id >= self.next || node.mode > 0o777
+                || node.data.len() > MAX_FILE || node.directory && !node.data.is_empty()
+                || self.nodes[..i].iter().any(|n| n.id == node.id)
+            { return false; }
+            let Some(total) = bytes.checked_add(node.data.len()) else { return false; };
+            bytes = total;
+            if let Some(path) = node.path {
+                if path.len == 0 || path.len > MAX_PATH || Path::parse(&path.bytes[..path.len]) != Some(path)
+                    || self.nodes[..i].iter().any(|n| n.path == Some(path))
+                { return false; }
+                if let Some(parent) = path.parent()
+                    && !self.find(parent).is_some_and(|p| self.nodes[p].directory) { return false; }
+            } else if !self.files.iter().any(|f| f.node == node.id) { return false; }
+        }
+        bytes <= MAX_LINKED_BYTES && self.files.iter().enumerate().all(|(i, file)| {
+            file.id != 0 && file.id < self.next && file.offset <= MAX_FILE
+                && file.flags & !31 == 0 && file.flags & (READ | WRITE) != 0
+                && !self.files[..i].iter().any(|f| f.id == file.id)
+                && self.nodes.iter().any(|n| n.id == file.node && !n.directory)
+        })
+    }
+
     /// Pin the exact file version authorized for execution under this lock.
     pub fn executable(&self, name: &[u8], uid: Credentials) -> Option<FileBytes> {
         let path = self.resolve(name, uid)?;
@@ -676,6 +718,44 @@ mod security_tests {
         let mut fs = Vfs { nodes: Vec::new(), files: Vec::new(), next: 1 };
         fs.insert(Path::parse(b"/").unwrap(), true, 0, 0, 0o755).unwrap();
         fs
+    }
+
+    #[test]
+    fn capacity_and_consistency_include_open_unlinked_files() {
+        let mut fs = empty();
+        let root = Credentials { uid: 0, gid: 0 };
+        fs.mount_data(&[]).unwrap();
+        assert!(fs.consistent());
+        let before = fs.capacity(b"/", root).unwrap();
+        let fd = fs.open(b"/data/file", root, READ | WRITE | CREATE, 0o600).unwrap();
+        fs.write(fd, b"hello").unwrap();
+        let allocated = fs.capacity(b"/data", root).unwrap();
+        assert_eq!(allocated[1], before[1] + 5);
+        assert_eq!(allocated[3], before[3] + 1);
+        fs.remove(b"/data/file", root, false).unwrap();
+        assert!(fs.consistent());
+        assert_eq!(fs.capacity(b"/data", root), Some(allocated));
+        fs.retain_files(|id| id != fd);
+        assert_eq!(fs.capacity(b"/", root), Some(before));
+        assert!(fs.consistent());
+        fs.nodes[1].id = fs.nodes[0].id;
+        assert!(!fs.consistent());
+    }
+
+    #[test]
+    fn maximum_file_size_and_pool_limit() {
+        let mut fs = empty();
+        let root = Credentials { uid: 0, gid: 0 };
+        let fd = fs.open(b"/large", root, READ | WRITE | CREATE, 0o600).unwrap();
+        assert_eq!(fs.seek(fd, (MAX_FILE - 1) as i64, 0), Some((MAX_FILE - 1) as u64));
+        assert_eq!(fs.write(fd, b"Z"), Some(1));
+        assert_eq!(fs.capacity(b"/", root).unwrap()[1], MAX_FILE as u64);
+        assert!(fs.write(fd, b"X").is_none());
+        assert_eq!(fs.seek(fd, (MAX_FILE - 2) as i64, 0), Some((MAX_FILE - 2) as u64));
+        let mut tail = [0xff; 2];
+        assert_eq!(fs.peek(fd, &mut tail), Some(2));
+        assert_eq!(&tail, b"\0Z");
+        assert!(fs.consistent());
     }
 
     #[test]

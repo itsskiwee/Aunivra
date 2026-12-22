@@ -26,6 +26,8 @@ const MAP_BASE: usize = 0x0000_0001_0000_0000;
 const MAP_END: usize = 0x0000_6000_0000_0000;
 const MAX_MAP_BYTES: usize = 1 << 30;
 const MAX_SHARED_BYTES: usize = 16 << 20;
+// Bound the number of live shared file pages across all processes.
+const MAX_CACHED_FILE_PAGES: usize = (64 << 20) / PAGE;
 const COW: u64 = 1 << 9;
 static PRESSURE_DENIALS: AtomicU64 = AtomicU64::new(0);
 
@@ -64,9 +66,25 @@ struct FileMapping {
 struct SharedFrame {
     references: AtomicUsize,
     physical: u64,
+    cache_key: Option<(usize, usize)>,
 }
 
 struct FrameRef(NonNull<SharedFrame>);
+
+// Entries do not own a frame reference. The last mapping removes the entry
+// while holding this lock. The file handle prevents version identity reuse.
+struct CachedPage {
+    file: crate::vfs::FileBytes,
+    offset: usize,
+    frame: usize,
+}
+static FILE_PAGES: crate::sync::SpinLock<Vec<CachedPage>> = crate::sync::SpinLock::new(Vec::new());
+static FILE_PAGE_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Live shared file pages and cumulative cache hits.
+pub fn shared_file_statistics() -> [u64; 2] {
+    [FILE_PAGES.lock().len() as u64, FILE_PAGE_HITS.load(Ordering::Relaxed)]
+}
 
 impl FrameRef {
     fn new(physical: u64) -> Result<Self, ()> {
@@ -76,9 +94,35 @@ impl FrameRef {
             pointer.as_ptr().write(SharedFrame {
                 references: AtomicUsize::new(1),
                 physical,
+                cache_key: None,
             })
         };
         Ok(Self(pointer))
+    }
+
+    fn cached(file: &crate::vfs::FileBytes, offset: usize) -> Option<Self> {
+        let cache = FILE_PAGES.lock();
+        let page = cache.iter().find(|p| p.file.identity() == file.identity() && p.offset == offset)?;
+        let pointer = NonNull::new(page.frame as *mut SharedFrame)?;
+        unsafe { pointer.as_ref() }.references.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n > 0 && n < usize::MAX / 2).then(|| n + 1)
+        }).expect("invalid cached frame reference count");
+        FILE_PAGE_HITS.fetch_add(1, Ordering::Relaxed);
+        Some(Self(pointer))
+    }
+
+    fn publish(physical: u64, file: &crate::vfs::FileBytes, offset: usize) -> Result<Self, ()> {
+        let mut cache = FILE_PAGES.lock();
+        if cache.len() >= MAX_CACHED_FILE_PAGES { return Err(()); }
+        cache.try_reserve(1).map_err(|_| ())?;
+        let reference = Self::new(physical)?;
+        unsafe { (*reference.0.as_ptr()).cache_key = Some((file.identity(), offset)) };
+        cache.push(CachedPage { file: file.clone(), offset, frame: reference.0.as_ptr() as usize });
+        Ok(reference)
+    }
+
+    fn physical(&self) -> u64 {
+        unsafe { self.0.as_ref() }.physical
     }
 }
 
@@ -97,9 +141,17 @@ impl Clone for FrameRef {
 impl Drop for FrameRef {
     fn drop(&mut self) {
         let frame = unsafe { self.0.as_ref() };
+        let mut cache = frame.cache_key.map(|_| FILE_PAGES.lock());
         let old = frame.references.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .expect("frame reference underflow");
         if old == 1 {
+            if let Some(cache) = cache.as_mut() {
+                let index = cache.iter().position(|p| p.frame == self.0.as_ptr() as usize)
+                    .expect("missing cached frame");
+                cache.swap_remove(index);
+                if cache.is_empty() { **cache = Vec::new(); }
+            }
+            drop(cache);
             let mut allocator = crate::PAGE_ALLOCATOR.lock();
             assert!(
                 allocator.free_page(frame.physical).is_ok(),
@@ -679,12 +731,13 @@ impl AddressSpace {
         }
     }
 
-    /// Reserve a private view of a readable file version. Pages are copied on first use.
+    /// Reserve a readable file version. Shared views use immutable cached pages.
     pub fn map_file(
         &mut self,
         data: crate::vfs::FileBytes,
         offset: usize,
         length: usize,
+        shared: bool,
     ) -> Result<usize, ()> {
         if offset & (PAGE - 1) != 0 || length == 0 || length > MAX_MAP_BYTES {
             return Err(());
@@ -702,7 +755,9 @@ impl AddressSpace {
             }
         };
         let start = self.map_anonymous(length, false, false)?;
-        self.regions.last_mut().ok_or(())?.file = Some(slot);
+        let region = self.regions.last_mut().ok_or(())?;
+        region.file = Some(slot);
+        region.shared = shared;
         let mapping = Some(FileMapping { start, offset, data });
         if slot == self.file_maps.len() {
             self.file_maps.push(mapping);
@@ -781,6 +836,12 @@ impl AddressSpace {
             return Err(());
         }
         let end = self.anonymous_range(start, length)?;
+        // Shared file versions are immutable. Never grant a writable alias.
+        if access & 2 != 0 && self.regions.iter().any(|r| {
+            r.start < end && start < r.end && r.shared && r.file.is_some()
+        }) {
+            return Err(());
+        }
         self.regions.try_reserve(2).map_err(|_| ())?;
         let mut window = Window::install(self.kernel_root).ok_or(())?;
         for i in 0..self.mappings.len() {
@@ -927,6 +988,18 @@ impl AddressSpace {
             Some(w) => w,
             None => return false,
         };
+        if region.shared && let Some(slot) = region.file {
+            let Some(mapping) = self.file_maps.get(slot).and_then(Option::as_ref) else {
+                return false;
+            };
+            let Some(offset) = page.checked_sub(mapping.start).and_then(|n| n.checked_add(mapping.offset)) else {
+                return false;
+            };
+            if let Some(reference) = FrameRef::cached(&mapping.data, offset) {
+                let physical = reference.physical();
+                return self.map_reference(page, physical, 5 | self.nx, reference, &mut window).is_ok();
+            }
+        }
         let Ok(physical) = self.map_page(page, region.writable, false, &mut window) else {
             return false;
         };
@@ -946,6 +1019,15 @@ impl AddressSpace {
                     return false;
                 };
                 unsafe { ptr::copy_nonoverlapping(mapping.data.as_ptr().add(offset), target, count) };
+            }
+            if region.shared {
+                let Ok(reference) = FrameRef::publish(physical, &mapping.data, offset) else {
+                    self.unmap_page(page, &mut window);
+                    return false;
+                };
+                let owned = self.owned.iter().position(|&p| p == physical).expect("owned file page");
+                self.owned.swap_remove(owned);
+                self.mappings.last_mut().expect("new file mapping").shared = Some(reference);
             }
         }
         true

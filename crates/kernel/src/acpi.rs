@@ -4,6 +4,7 @@ use crate::firmware_mapping::Window;
 
 const SDT_HEADER: u64 = 36;
 pub const MAX_IO_APICS: usize = 8;
+const MAX_PROCESSOR_IDS: usize = 256;
 
 #[derive(Clone, Copy, Default)]
 pub struct IoApic {
@@ -26,6 +27,8 @@ pub struct Madt {
     pub routes: [Route; ISA_IRQS.len()],
     pub legacy_pic: bool,
     pub local_nmi: [Option<u32>; 2],
+    pub enabled_processors: usize,
+    pub processors_truncated: bool,
 }
 
 pub fn discover(window: &mut Window, regions: &[MemoryRegion], rsdp: u64) -> Option<(Madt, Option<u64>)> {
@@ -184,7 +187,10 @@ impl Reader<'_> {
             }),
             legacy_pic: dword(&header[4..]) & 1 != 0,
             local_nmi: [None; 2],
+            enabled_processors: 0,
+            processors_truncated: false,
         };
+        let mut processor_ids = [0u32; MAX_PROCESSOR_IDS];
         let mut overrides = [false; ISA_IRQS.len()];
         let mut local_override = false;
         let mut offset = 44;
@@ -198,6 +204,27 @@ impl Reader<'_> {
                 return None;
             }
             match kind {
+                0 | 9 => {
+                    let (id, flags) = if kind == 0 {
+                        if length < 8 { return None; }
+                        let fields = self.bytes::<6>(base + offset + 2)?;
+                        (u32::from(fields[1]), dword(&fields[2..]))
+                    } else {
+                        if length < 16 { return None; }
+                        let fields = self.bytes::<8>(base + offset + 4)?;
+                        (dword(&fields), dword(&fields[4..]))
+                    };
+                    if flags & 1 != 0 {
+                        let count = madt.enabled_processors;
+                        if processor_ids[..count].contains(&id) { return None; }
+                        if count == MAX_PROCESSOR_IDS {
+                            madt.processors_truncated = true;
+                        } else {
+                            processor_ids[count] = id;
+                            madt.enabled_processors += 1;
+                        }
+                    }
+                }
                 1 => {
                     if length < 12 || madt.io_count == MAX_IO_APICS {
                         return None;

@@ -68,6 +68,29 @@ be zero. See the [SDK](../crates/user-sdk/src/lib.rs) for typed wrappers.
 | 84 | low and high 64-bit syscall masks | Irreversibly reduce the process syscall filter |
 | 85, 86 | capability mask, or none | Irreversibly reduce or read process capabilities |
 | 87 | `NetworkStatistics` output pointer | Read cumulative Ethernet packet, byte and drop counters. Fails without an interface |
+| 88 | readable file descriptor, page-aligned offset, length | Reserve a shared immutable file view |
+| 89 | output pointer to two `u64` values | Read live shared file pages and cumulative cache hits |
+| 90 | trace mask | Privileged. Start a fresh trace with bits 1 (syscalls) and 2 (dispatch), or stop with 0 |
+| 91 | sequence, `TraceEvent` output pointer | Privileged. Read the next retained event, or return 0 when empty |
+| 92 | output pointer to four `u64` values | Read timer, keyboard, mouse and NMI interrupt counts |
+| 93 | IPv4 address | Start an ICMP echo and return a process-owned ticket |
+| 94 | ticket | Return 0 while pending, elapsed nanoseconds plus 1 on success, or failure |
+| 95, 96 | descriptor, `IoVector` array, count up to 16 | Read or write vectors of up to 1024 bytes each |
+| 97 | path, length, output pointer to four `u64` values | Read shared VFS capacity in bytes and node slots, total then used |
+| 98 | none | Privileged in-memory VFS consistency check. Returns 0 when consistent |
+| 99 | `NetworkDiagnostics` output pointer | Read interface configuration and network resource counts |
+
+Capacity includes open unlinked files. The consistency check requires root and
+the audit capability and checks in-memory metadata. Persistent snapshots have
+separate mount validation.
+
+An `IoVector` contains a 64-bit address and 64-bit length. A transfer can
+return a short count. A blocked first vector waits for I/O and returns its count.
+
+Trace records contain sequence, tick, kind, process ID and a value. The value is
+the syscall number or dispatched thread ID. The ring retains 128 records. Trace
+control and reading require root with the audit capability. Echo tickets expire
+after three seconds and are released when their owner exits.
 
 Paths use explicit byte lengths and absolute ASCII names. Modern VFS paths are
 limited to 255 bytes and components to 63 bytes. Boot paths used for program

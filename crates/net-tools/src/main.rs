@@ -54,7 +54,7 @@ fn port(text: &str) -> Option<u16> {
 }
 
 fn usage() -> ! {
-    sdk::write(b"usage: NET.ELF dhcp | NET.ELF dns <server> <name> [port] | NET.ELF stats\n");
+    sdk::write(b"usage: NET.ELF dhcp | dns <server> <name> [port] | ping <address> | stats | status\n");
     sdk::exit(2)
 }
 
@@ -84,6 +84,18 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _: *const *const u
             decimal(u64::from(lease.seconds));
             sdk::write(b"\n");
         }
+        Some("status") if argc == 2 => {
+            let Some(info) = sdk::network_diagnostics() else { sdk::exit(1); };
+            sdk::write(b"configured "); decimal(info.configured); sdk::write(b"\n");
+            for (label, value) in [(b"address ".as_slice(), info.address), (b"mask ", info.mask),
+                                    (b"gateway ", info.gateway)] {
+                sdk::write(label); address(value as u32); sdk::write(b"\n");
+            }
+            for (label, value) in [(b"sockets ".as_slice(), info.sockets), (b"neighbors ", info.neighbors),
+                                   (b"pending packets ", info.pending_packets), (b"pending pings ", info.pending_pings)] {
+                sdk::write(label); decimal(value); sdk::write(b"\n");
+            }
+        }
         Some("stats") if argc == 2 => {
             let Some(stats) = sdk::network_statistics() else {
                 sdk::write(b"Network interface unavailable\n");
@@ -98,6 +110,16 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _: *const *const u
                 decimal(value);
                 sdk::write(b"\n");
             }
+        }
+        Some("ping") if argc == 3 => {
+            let Some(target) = get(2).and_then(sdk::net_clients::ipv4) else { usage(); };
+            let Some(elapsed) = sdk::ping(target) else {
+                sdk::write(b"ICMP echo failed\n");
+                sdk::exit(1);
+            };
+            sdk::write(b"round trip ns ");
+            decimal(elapsed);
+            sdk::write(b"\n");
         }
         Some("dns") if argc == 4 || argc == 5 => {
             let Some(server) = get(2).and_then(sdk::net_clients::ipv4) else {

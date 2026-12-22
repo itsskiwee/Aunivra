@@ -11,6 +11,8 @@ const MAX_RETRIES: u8 = 5;
 const MAX_FLIGHTS: usize = 32;
 const MAX_SOCKETS: usize = 256;
 const MAX_DATAGRAMS: usize = 16;
+const MAX_PINGS: usize = 32;
+const PING_TIMEOUT_NS: u64 = 3_000_000_000;
 const FIN: u8 = 1;
 const SYN: u8 = 2;
 const ACK: u8 = 16;
@@ -50,6 +52,14 @@ struct Flight {
     data: Vec<u8>,
     sent_ns: u64,
     retries: u8,
+}
+
+struct Ping {
+    id: u64,
+    owner: u64,
+    target: u32,
+    started: u64,
+    reply_ns: Option<u64>,
 }
 struct Socket {
     id: u64,
@@ -106,6 +116,7 @@ pub struct Network {
     sequence: u32,
     ping_reply: Option<u16>,
     ping_sequence: u16,
+    pings: Vec<Ping>,
     #[cfg(feature = "test-net-loss")]
     dropped_syn: bool,
     #[cfg(feature = "test-net-loss")]
@@ -188,6 +199,7 @@ impl Network {
             sequence: 0x1020_3040,
             ping_reply: None,
             ping_sequence: 0,
+            pings: Vec::new(),
             #[cfg(feature = "test-net-loss")]
             dropped_syn: false,
             #[cfg(feature = "test-net-loss")]
@@ -827,6 +839,14 @@ impl Network {
             (0, 0) if word(data, 4) == 0xa117 => {
                 self.ping_reply = Some(word(data, 6));
             }
+            (0, 0) if word(data, 4) == 0xa118 && data.len() == 16 => {
+                let id = u64::from_be_bytes(data[8..16].try_into().ok()?);
+                if word(data, 6) != id as u16 { return None; }
+                if let Some(ping) = self.pings.iter_mut().find(|p| p.id == id && p.target == src) {
+                    let elapsed = crate::timer::monotonic_ns().saturating_sub(ping.started);
+                    if elapsed < PING_TIMEOUT_NS { ping.reply_ns = Some(elapsed); }
+                }
+            }
             _ => {}
         }
         Some(())
@@ -1016,6 +1036,49 @@ impl Network {
         self.pump();
         self.ping_reply == Some(seq)
     }
+
+    fn begin_ping(&mut self, owner: u64, target: u32) -> Option<u64> {
+        if target == 0 || target >> 28 >= 14 { return None; }
+        let source = if local_ip(target) { LOOPBACK } else {
+            let config = self.configuration?;
+            if config.address == 0 || target == (config.address | !config.mask) { return None; }
+            config.address
+        };
+        let now = crate::timer::monotonic_ns();
+        self.pings.retain(|p| now.saturating_sub(p.started) < PING_TIMEOUT_NS);
+        if self.pings.len() >= MAX_PINGS || self.pings.iter().filter(|p| p.owner == owner).count() >= 4 {
+            return None;
+        }
+        self.pings.try_reserve(1).ok()?;
+        let id = self.next_id;
+        self.next_id = id.checked_add(1)?;
+        let mut request = [0u8; 16];
+        request[0] = 8;
+        request[4..6].copy_from_slice(&0xa118u16.to_be_bytes());
+        request[6..8].copy_from_slice(&(id as u16).to_be_bytes());
+        request[8..].copy_from_slice(&id.to_be_bytes());
+        let checksum = finish(sum(0, &request));
+        request[2..4].copy_from_slice(&checksum.to_be_bytes());
+        self.ip_send(source, target, 1, &request)?;
+        self.pings.push(Ping { id, owner, target, started: now, reply_ns: None });
+        Some(id)
+    }
+
+    fn poll_ping(&mut self, owner: u64, id: u64) -> Option<u64> {
+        self.pump();
+        let index = self.pings.iter().position(|p| p.id == id && p.owner == owner)?;
+        if let Some(elapsed) = self.pings[index].reply_ns {
+            self.pings.swap_remove(index);
+            if self.pings.is_empty() { self.pings = Vec::new(); }
+            return Some(elapsed.saturating_add(1));
+        }
+        if crate::timer::monotonic_ns().saturating_sub(self.pings[index].started) >= PING_TIMEOUT_NS {
+            self.pings.swap_remove(index);
+            if self.pings.is_empty() { self.pings = Vec::new(); }
+            return None;
+        }
+        Some(0)
+    }
 }
 
 // The scheduler owns descriptor references. Network state is serialized here.
@@ -1038,6 +1101,22 @@ pub fn statistics() -> Option<[u64; 6]> {
           TX_BYTES.load(Ordering::Relaxed), TX_DROPPED.load(Ordering::Relaxed)])
 }
 
+/// Interface configuration and bounded network resource usage.
+pub fn diagnostics() -> [u64; 8] {
+    let network = NETWORK.lock();
+    let config = network.configuration;
+    [
+        u64::from(config.is_some_and(|c| c.address != 0)),
+        u64::from(config.map_or(0, |c| c.address)),
+        u64::from(config.map_or(0, |c| c.mask)),
+        u64::from(config.map_or(0, |c| c.gateway)),
+        network.sockets.len() as u64,
+        network.neighbors.iter().filter(|n| n.is_some()).count() as u64,
+        network.pending.len() as u64,
+        network.pings.len() as u64,
+    ]
+}
+
 /// Poll the interface and retransmission timers while the scheduler owns the CPU.
 pub fn tick() {
     if ACTIVE.load(Ordering::Acquire) {
@@ -1046,7 +1125,23 @@ pub fn tick() {
 }
 
 pub fn needs_poll() -> bool {
-    ACTIVE.load(Ordering::Acquire) && !NETWORK.lock().sockets.is_empty()
+    if !ACTIVE.load(Ordering::Acquire) { return false; }
+    let network = NETWORK.lock();
+    !network.sockets.is_empty() || !network.pings.is_empty()
+}
+
+pub fn begin_ping(owner: u64, target: u32) -> Option<u64> {
+    NETWORK.lock().begin_ping(owner, target)
+}
+
+pub fn poll_ping(owner: u64, id: u64) -> Option<u64> {
+    NETWORK.lock().poll_ping(owner, id)
+}
+
+pub fn cancel_pings(owner: u64) {
+    let mut network = NETWORK.lock();
+    network.pings.retain(|p| p.owner != owner);
+    if network.pings.is_empty() { network.pings = Vec::new(); }
 }
 
 #[repr(C)]

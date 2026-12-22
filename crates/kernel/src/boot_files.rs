@@ -439,11 +439,11 @@ impl Volume {
 }
 
 #[cfg(target_arch = "x86_64")]
-pub fn load_init(info: &BootInfo) -> Option<&'static [u8]> {
+pub fn load_init(info: &BootInfo, path: Option<&[u8]>) -> Option<&'static [u8]> {
     if INIT_ATTEMPTED.swap(true, Ordering::AcqRel) { return None; }
     // SAFETY: this function writes the boot buffer once, before publishing its length.
     let image = unsafe { &mut *core::ptr::addr_of_mut!(INIT_FILE) };
-    if info.user_image_physical != 0 || info.user_image_size != 0 {
+    if path.is_none() && (info.user_image_physical != 0 || info.user_image_size != 0) {
         if info.user_image_physical == 0
             || info.user_image_size == 0
             || info.user_image_size > MAX_FILE_BYTES as u64
@@ -472,7 +472,7 @@ pub fn load_init(info: &BootInfo) -> Option<&'static [u8]> {
         return Some(&image[..info.user_image_size as usize]);
     }
     let volume = Volume::open().ok()?;
-    let length = volume.read_file(b"/AUNIVRA/INIT.ELF", image).ok()?;
+    let length = volume.read_file(path.unwrap_or(b"/AUNIVRA/INIT.ELF"), image).ok()?;
     #[cfg(feature = "verified-boot")]
     if !crate::verified_programs::init_allowed(&image[..length]) {
         crate::serial_line("AUNIVRA: INIT_AUTHENTICATION_FAILED");

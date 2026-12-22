@@ -111,7 +111,8 @@ def main():
                     if "NET_TEST_PASS" in log and "USER_MEMORY_RECLAIMED" in log:
                         output = log.replace("AUNIVRA: USER_OUTPUT ", "")
                         assert all(marker in output for marker in ("VIRTIO_NET_READY", "address 10.0.2.15", "192.0.2.1",
-                                                                    "rx packets ", "tx packets ")), log[-5000:]
+                                                                    "rx packets ", "tx packets ", "configured 1",
+                                                                    "gateway 10.0.2.2", "pending packets ")), log[-5000:]
                         if loss:
                             assert "TEST_NET_DROP_SYN" in log and "TEST_NET_DROP_DATA" in log, log[-5000:]
                         break

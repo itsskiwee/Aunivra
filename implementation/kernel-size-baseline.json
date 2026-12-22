@@ -1,0 +1,13 @@
+{
+  "compiler": "rustc 1.99.0 (b940084d7 2026-09-28)",
+  "sizes": {
+    "full": {
+      "elf_bytes": 197448,
+      "loaded_bytes": 367113
+    },
+    "minimal": {
+      "elf_bytes": 189024,
+      "loaded_bytes": 354705
+    }
+  }
+}

@@ -47,11 +47,19 @@ extern "C" fn _start() -> ! {
         }),
         b"NET_FAIL_DHCP\n",
     );
+    let info = sdk::network_diagnostics().unwrap();
+    check(info.configured == 1 && info.address == 0x0a00_020f && info.mask == 0xffff_ff00
+        && info.gateway == 0x0a00_0202, b"NET_FAIL_DIAGNOSTICS\n");
+    let status = sdk::spawn_with(b"/AUNIVRA/NET.ELF", &["net", "status"], &[]);
+    check(status != sdk::ERROR && sdk::wait(status) == 0, b"NET_FAIL_STATUS_TOOL\n");
     let dhcp = sdk::spawn_with(b"/AUNIVRA/NET.ELF", &["net", "dhcp"], &[]);
     check(
         dhcp != sdk::ERROR && sdk::wait(dhcp) == 0,
         b"NET_FAIL_DHCP_TOOL\n",
     );
+    check(sdk::ping(0x0a00_0202).is_some(), b"NET_FAIL_ICMP_GATEWAY\n");
+    check(sdk::ping(0x7f00_0001).is_some(), b"NET_FAIL_ICMP_LOOPBACK\n");
+    check(sdk::ping(0xe000_0001).is_none(), b"NET_FAIL_ICMP_MULTICAST\n");
     let udp = sdk::udp_socket();
     check(udp != sdk::ERROR, b"NET_FAIL_UDP_SOCKET\n");
     let destination = sdk::Endpoint {

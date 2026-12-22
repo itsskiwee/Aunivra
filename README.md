@@ -1,5 +1,9 @@
 # Aunivra
 
+See the [master development checklist](implementation/master-development-checklist.md)
+and [verification evidence](implementation/checklist-evidence.md) for the status
+of the full system and its remaining acceptance requirements.
+
 A text-only i686 kernel in Rust and x86 assembly for **128 KiB of total guest RAM**. The expanded build runs as many isolated applications as usable RAM allows with preemptive multitasking. Programs can use the keyboard, terminal, clock, files and up to 32 KiB of writable data. The kernel has no GUI or kernel heap.
 
 ## Try it on Windows

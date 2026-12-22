@@ -84,6 +84,10 @@ impl Shell {
             graphics::print(format_args!("{}\n", path));
         } else if command.eq_ignore_ascii_case(b"version") || command.eq_ignore_ascii_case(b"ver") {
             graphics::print(format_args!("Aunivra OS x86 shell\n"));
+        } else if command.eq_ignore_ascii_case(b"cpu") {
+            crate::cpu::report();
+            crate::cpu::report_full();
+            graphics::print(format_args!("CPU feature report written to COM1.\n"));
         } else if command.eq_ignore_ascii_case(b"uptime") {
             let seconds = crate::timer::ticks() / crate::timer::TICKS_PER_SECOND;
             graphics::print(format_args!(
@@ -433,11 +437,14 @@ fn print_help(command: Option<&[u8]>) {
                 "uptime  show time since the kernel timer started\n"
             ));
         }
+        Some(name) if name.eq_ignore_ascii_case(b"cpu") => {
+            graphics::print(format_args!("cpu  write the CPU feature report to COM1\n"));
+        }
         Some(_) => graphics::print(format_args!("help: no help for that command\n")),
         None => graphics::print(format_args!(
             "Commands: help [command], ls [path], cd [path], pwd, cat [-n] <file>,\n\
              head [-n lines] <file>, wc <file>, run [program], echo [-n] <text>,\n\
-             uptime, version, clear\n\
+             uptime, version, cpu, clear\n\
              Filesystem commands are read-only. Use help <command> for details.\n"
         )),
     }
