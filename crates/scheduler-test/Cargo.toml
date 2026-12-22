@@ -38,3 +38,11 @@ path = "src/persist.rs"
 [[bin]]
 name = "scheduler-endurance"
 path = "src/endurance.rs"
+
+[[bin]]
+name = "scheduler-network"
+path = "src/network.rs"
+
+[[bin]]
+name = "verified-program-test"
+path = "src/verified_program.rs"

@@ -1,10 +1,32 @@
 //! A small in-memory filesystem. File descriptions survive unlink and share
 //! their offsets across descriptor duplication and fork.
 use crate::sync::SpinLock;
-use alloc::vec::Vec;
+use alloc::{
+    alloc::{alloc, dealloc, Layout},
+    vec::Vec,
+};
+use core::{
+    ops::Deref,
+    ptr::{self, NonNull},
+    sync::atomic::{fence, AtomicUsize, Ordering},
+};
 
 const MAX_PATH: usize = 255;
-const MAX_FILE: usize = 1 << 20;
+const MAX_FILE: usize = 64 << 20;
+const MAX_EXECUTABLE_BYTES: usize = 64 << 10;
+const MAX_NODES: usize = 1024;
+const MAX_OPEN_FILES: usize = 4096;
+const MAX_LINKED_BYTES: usize = 64 << 20;
+const SNAPSHOT_V2: &[u8; 8] = b"AVFSv2\0\0";
+const SNAPSHOT_V3: &[u8; 8] = b"AVFSv3\0\0";
+
+#[derive(Clone, Copy)]
+pub struct Credentials {
+    pub uid: u64,
+    pub gid: u64,
+}
+
+fn timestamp() -> u64 { crate::rtc::unix_ns().unwrap_or(0) }
 pub const READ: u64 = 1;
 pub const WRITE: u64 = 2;
 pub const CREATE: u64 = 4;
@@ -80,8 +102,71 @@ struct Node {
     path: Option<Path>,
     directory: bool,
     owner: u64,
+    group: u64,
     mode: u16,
-    data: Vec<u8>,
+    data: FileBytes,
+    // Creation, modification, access and metadata-change times in Unix ns.
+    times: [u64; 4],
+}
+
+struct FileStorage {
+    references: AtomicUsize,
+    bytes: Vec<u8>,
+}
+
+/// Immutable file versions may be pinned by private memory mappings.
+pub struct FileBytes(NonNull<FileStorage>);
+
+// SAFETY: the allocation owns a Send Vec. Shared versions are immutable, and
+// their atomic reference count keeps the allocation alive across threads.
+unsafe impl Send for FileBytes {}
+// SAFETY: mutation requires a unique handle. A shared version is copied first.
+unsafe impl Sync for FileBytes {}
+
+impl FileBytes {
+    fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
+        let pointer = NonNull::new(unsafe { alloc(Layout::new::<FileStorage>()) }.cast::<FileStorage>())?;
+        unsafe { pointer.as_ptr().write(FileStorage { references: AtomicUsize::new(1), bytes }) };
+        Some(Self(pointer))
+    }
+
+    fn unique(&mut self) -> Option<&mut Vec<u8>> {
+        if unsafe { self.0.as_ref() }.references.load(Ordering::Acquire) != 1 {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(self.len()).ok()?;
+            copy.extend_from_slice(self);
+            *self = Self::from_bytes(copy)?;
+        }
+        Some(&mut unsafe { self.0.as_mut() }.bytes)
+    }
+}
+
+impl Deref for FileBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &unsafe { self.0.as_ref() }.bytes }
+}
+
+impl Clone for FileBytes {
+    fn clone(&self) -> Self {
+        unsafe { self.0.as_ref() }.references.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n > 0 && n < usize::MAX / 2).then(|| n + 1)
+        }).expect("invalid file reference count");
+        Self(self.0)
+    }
+}
+
+impl Drop for FileBytes {
+    fn drop(&mut self) {
+        let old = unsafe { self.0.as_ref() }.references.try_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1))
+            .expect("file reference underflow");
+        if old == 1 {
+            fence(Ordering::Acquire);
+            unsafe {
+                ptr::drop_in_place(self.0.as_ptr());
+                dealloc(self.0.as_ptr().cast(), Layout::new::<FileStorage>());
+            }
+        }
+    }
 }
 
 struct OpenFile {
@@ -117,7 +202,7 @@ pub fn initialize() -> bool {
     }
     for (name, mode) in [(b"/".as_slice(), 0o755), (b"/tmp".as_slice(), 0o777)] {
         let path = Path::parse(name).unwrap();
-        if fs.insert(path, true, 0, mode).is_none() {
+        if fs.insert(path, true, 0, 0, mode).is_none() {
             return false;
         }
     }
@@ -129,6 +214,9 @@ impl Vfs {
     /// files are deliberately excluded from the on-disk image.
     pub fn data_snapshot(&self, limit: usize) -> Option<Vec<u8>> {
         let mut output = Vec::new();
+        if limit < SNAPSHOT_V3.len() { return None; }
+        output.try_reserve(SNAPSHOT_V3.len()).ok()?;
+        output.extend_from_slice(SNAPSHOT_V3);
         for node in &self.nodes {
             let Some(path) = node.path else {
                 continue;
@@ -137,10 +225,10 @@ impl Vfs {
             if name != b"/data" && !name.starts_with(b"/data/") {
                 continue;
             }
-            let size = 13usize
+            let size = 49usize
                 .checked_add(name.len())?
                 .checked_add(node.data.len())?;
-            if output.len().checked_add(size)? > limit || node.owner > u32::MAX as u64 {
+            if output.len().checked_add(size)? > limit || node.owner > u32::MAX as u64 || node.group > u32::MAX as u64 {
                 return None;
             }
             output.try_reserve(size).ok()?;
@@ -149,6 +237,8 @@ impl Vfs {
             output.extend_from_slice(&(node.owner as u32).to_le_bytes());
             output.push(u8::from(node.directory));
             output.extend_from_slice(&(node.data.len() as u32).to_le_bytes());
+            output.extend_from_slice(&(node.group as u32).to_le_bytes());
+            for time in node.times { output.extend_from_slice(&time.to_le_bytes()); }
             output.extend_from_slice(name);
             output.extend_from_slice(&node.data);
         }
@@ -161,10 +251,12 @@ impl Vfs {
         let original = self.nodes.len();
         let result = (|| {
             if bytes.is_empty() {
-                self.insert(Path::parse(b"/data")?, true, 0, 0o777)?;
+                self.insert(Path::parse(b"/data")?, true, 0, 0, 0o777)?;
                 return Some(());
             }
-            let mut at = 0usize;
+            let version3 = bytes.starts_with(SNAPSHOT_V3);
+            let version2 = version3 || bytes.starts_with(SNAPSHOT_V2);
+            let mut at = if version2 { SNAPSHOT_V2.len() } else { 0 };
             let mut root = false;
             while at < bytes.len() {
                 let header = bytes.get(at..at.checked_add(13)?)?;
@@ -181,6 +273,19 @@ impl Vfs {
                     return None;
                 }
                 at += 13;
+                let group = if version3 {
+                    let raw = bytes.get(at..at.checked_add(4)?)?;
+                    at += 4;
+                    u32::from_le_bytes(raw.try_into().ok()?) as u64
+                } else { owner };
+                let mut times = [0; 4];
+                if version2 {
+                    let raw = bytes.get(at..at.checked_add(32)?)?;
+                    for (time, data) in times.iter_mut().zip(raw.chunks_exact(8)) {
+                        *time = u64::from_le_bytes(data.try_into().ok()?);
+                    }
+                    at += 32;
+                }
                 let name = bytes.get(at..at.checked_add(length)?)?;
                 at += length;
                 let data = bytes.get(at..at.checked_add(size)?)?;
@@ -203,9 +308,11 @@ impl Vfs {
                         return None;
                     }
                 }
-                let i = self.insert(path, directory, owner, mode)?;
-                self.nodes[i].data.try_reserve_exact(size).ok()?;
-                self.nodes[i].data.extend_from_slice(data);
+                let i = self.insert(path, directory, owner, group, mode)?;
+                self.nodes[i].times = times;
+                let contents = self.nodes[i].data.unique()?;
+                contents.try_reserve_exact(size).ok()?;
+                contents.extend_from_slice(data);
             }
             root.then_some(())
         })();
@@ -224,11 +331,13 @@ impl Vfs {
     fn find(&self, path: Path) -> Option<usize> {
         self.nodes.iter().position(|n| n.path == Some(path))
     }
-    fn allowed(node: &Node, uid: u64, bits: u16) -> bool {
-        uid == 0 || ((node.mode >> if uid == node.owner { 6 } else { 0 }) & bits) == bits
+    fn allowed(node: &Node, credentials: Credentials, bits: u16) -> bool {
+        let shift = if credentials.uid == node.owner { 6 }
+            else if credentials.gid == node.group { 3 } else { 0 };
+        credentials.uid == 0 || ((node.mode >> shift) & bits) == bits
     }
 
-    fn traverse(&self, path: Path, uid: u64) -> Option<()> {
+    fn traverse(&self, path: Path, uid: Credentials) -> Option<()> {
         let mut parent = path.parent();
         while let Some(p) = parent {
             let node = &self.nodes[self.find(p)?];
@@ -241,7 +350,7 @@ impl Vfs {
     }
 
     // Check each original directory before normalizing dot components.
-    fn resolve(&self, name: &[u8], uid: u64) -> Option<Path> {
+    fn resolve(&self, name: &[u8], uid: Credentials) -> Option<Path> {
         let path = Path::parse(name)?;
         for (index, &byte) in name.iter().enumerate().skip(1) {
             if byte != b'/' {
@@ -257,28 +366,40 @@ impl Vfs {
         Some(path)
     }
 
-    fn writable_parent(&self, path: Path, uid: u64) -> Option<()> {
+    fn writable_parent(&self, path: Path, uid: Credentials) -> Option<()> {
         self.traverse(path, uid)?;
         let node = &self.nodes[self.find(path.parent()?)?];
         (node.directory && Self::allowed(node, uid, 3)).then_some(())
     }
 
-    fn insert(&mut self, path: Path, directory: bool, owner: u64, mode: u16) -> Option<usize> {
+    fn insert(&mut self, path: Path, directory: bool, owner: u64, group: u64, mode: u16) -> Option<usize> {
+        if self.nodes.len() >= MAX_NODES { return None; }
         self.nodes.try_reserve(1).ok()?;
         let id = self.id()?;
+        let now = timestamp();
         self.nodes.push(Node {
             id,
             path: Some(path),
             directory,
             owner,
+            group,
             mode: mode & 0o777,
-            data: Vec::new(),
+            data: FileBytes::from_bytes(Vec::new())?,
+            times: [now; 4],
         });
         Some(self.nodes.len() - 1)
     }
 
-    pub fn open(&mut self, name: &[u8], uid: u64, flags: u64, mode: u64) -> Option<u64> {
-        if flags & !31 != 0
+    fn touch_parent(&mut self, path: Path) {
+        if let Some(i) = path.parent().and_then(|p| self.find(p)) {
+            let now = timestamp();
+            self.nodes[i].times[1] = now;
+            self.nodes[i].times[3] = now;
+        }
+    }
+
+    pub fn open(&mut self, name: &[u8], uid: Credentials, flags: u64, mode: u64) -> Option<u64> {
+        if self.files.len() >= MAX_OPEN_FILES || flags & !31 != 0
             || flags & (READ | WRITE) == 0
             || flags & TRUNCATE != 0 && flags & WRITE == 0
             || flags & EXCLUSIVE != 0 && flags & CREATE == 0
@@ -296,10 +417,11 @@ impl Vfs {
             Some(i) => i,
             None if flags & CREATE != 0 => {
                 self.writable_parent(path, uid)?;
-                self.insert(path, false, uid, mode as u16)?
+                self.insert(path, false, uid.uid, uid.gid, mode as u16)?
             }
             None => return None,
         };
+        if exists.is_none() { self.touch_parent(path); }
         let node = &mut self.nodes[index];
         if node.directory
             || exists.is_some()
@@ -309,7 +431,10 @@ impl Vfs {
             return None;
         }
         if flags & TRUNCATE != 0 {
-            node.data.clear();
+            node.data = FileBytes::from_bytes(Vec::new())?;
+            let now = timestamp();
+            node.times[1] = now;
+            node.times[3] = now;
         }
         self.files.push(OpenFile {
             id: handle,
@@ -320,7 +445,7 @@ impl Vfs {
         Some(handle)
     }
 
-    pub fn mkdir(&mut self, name: &[u8], uid: u64, mode: u64) -> Option<()> {
+    pub fn mkdir(&mut self, name: &[u8], uid: Credentials, mode: u64) -> Option<()> {
         if mode > 0o777 {
             return None;
         }
@@ -329,10 +454,12 @@ impl Vfs {
             return None;
         }
         self.writable_parent(path, uid)?;
-        self.insert(path, true, uid, mode as u16).map(|_| ())
+        self.insert(path, true, uid.uid, uid.gid, mode as u16)?;
+        self.touch_parent(path);
+        Some(())
     }
 
-    pub fn remove(&mut self, name: &[u8], uid: u64, directory: bool) -> Option<()> {
+    pub fn remove(&mut self, name: &[u8], uid: Credentials, directory: bool) -> Option<()> {
         let path = self.resolve(name, uid)?;
         if matches!(&path.bytes[..path.len], b"/data" | b"/tmp") {
             return None;
@@ -349,26 +476,28 @@ impl Vfs {
             return None;
         }
         self.nodes[i].path = None;
+        self.touch_parent(path);
         self.collect();
         Some(())
     }
 
-    pub fn chmod(&mut self, name: &[u8], uid: u64, mode: u64) -> Option<()> {
+    pub fn chmod(&mut self, name: &[u8], uid: Credentials, mode: u64) -> Option<()> {
         if mode > 0o777 {
             return None;
         }
         let path = self.resolve(name, uid)?;
         self.traverse(path, uid)?;
         let i = self.find(path)?;
-        if uid != 0 && self.nodes[i].owner != uid {
+        if uid.uid != 0 && self.nodes[i].owner != uid.uid {
             return None;
         }
         self.nodes[i].mode = mode as u16;
+        self.nodes[i].times[3] = timestamp();
         Some(())
     }
 
     /// Size, mode, kind (1 file, 2 directory), and owner.
-    pub fn stat(&self, name: &[u8], uid: u64) -> Option<[u64; 4]> {
+    pub fn stat(&self, name: &[u8], uid: Credentials) -> Option<[u64; 4]> {
         let path = self.resolve(name, uid)?;
         self.traverse(path, uid)?;
         let n = &self.nodes[self.find(path)?];
@@ -380,7 +509,24 @@ impl Vfs {
         ])
     }
 
-    pub fn list(&self, name: &[u8], uid: u64, output: &mut [u8]) -> Option<usize> {
+    /// Pin the exact file version authorized for execution under this lock.
+    pub fn executable(&self, name: &[u8], uid: Credentials) -> Option<FileBytes> {
+        let path = self.resolve(name, uid)?;
+        let node = &self.nodes[self.find(path)?];
+        if node.directory || node.mode & 0o111 == 0 || !Self::allowed(node, uid, 1)
+            || node.data.len() > MAX_EXECUTABLE_BYTES
+        {
+            return None;
+        }
+        Some(node.data.clone())
+    }
+
+    pub fn stat_times(&self, name: &[u8], uid: Credentials) -> Option<[u64; 4]> {
+        let path = self.resolve(name, uid)?;
+        Some(self.nodes[self.find(path)?].times)
+    }
+
+    pub fn list(&self, name: &[u8], uid: Credentials, output: &mut [u8]) -> Option<usize> {
         let path = self.resolve(name, uid)?;
         self.traverse(path, uid)?;
         let dir = &self.nodes[self.find(path)?];
@@ -409,10 +555,36 @@ impl Vfs {
         Some(used)
     }
 
+    pub fn group(&self, name: &[u8], credentials: Credentials) -> Option<u64> {
+        let path = self.resolve(name, credentials)?;
+        Some(self.nodes[self.find(path)?].group)
+    }
+
+    pub fn set_group(&mut self, name: &[u8], credentials: Credentials, group: u64) -> Option<()> {
+        if credentials.uid != 0 || group > u32::MAX as u64 { return None; }
+        let path = self.resolve(name, credentials)?;
+        let index = self.find(path)?;
+        self.nodes[index].group = group;
+        self.nodes[index].times[3] = timestamp();
+        Some(())
+    }
+
     fn indices(&self, handle: u64) -> Option<(usize, usize)> {
         let f = self.files.iter().position(|f| f.id == handle)?;
         let n = self.nodes.iter().position(|n| n.id == self.files[f].node)?;
         Some((f, n))
+    }
+
+    pub fn descriptor_access(&self, handle: u64) -> Option<u64> {
+        let (file, _) = self.indices(handle)?;
+        Some(self.files[file].flags & (READ | WRITE))
+    }
+
+    /// Pin the readable version without changing the file description offset.
+    pub fn map_snapshot(&self, handle: u64) -> Option<FileBytes> {
+        let (file, node) = self.indices(handle)?;
+        (self.files[file].flags & READ != 0 && !self.nodes[node].directory)
+            .then(|| self.nodes[node].data.clone())
     }
 
     pub fn peek(&self, handle: u64, output: &mut [u8]) -> Option<usize> {
@@ -429,8 +601,9 @@ impl Vfs {
     }
 
     pub fn advance(&mut self, handle: u64, count: usize) -> Option<()> {
-        let (f, _) = self.indices(handle)?;
+        let (f, n) = self.indices(handle)?;
         self.files[f].offset = self.files[f].offset.checked_add(count)?;
+        if count != 0 { self.nodes[n].times[2] = timestamp(); }
         Some(())
     }
 
@@ -443,12 +616,22 @@ impl Vfs {
         let end = start
             .checked_add(bytes.len())
             .filter(|&end| end <= MAX_FILE)?;
-        let data = &mut self.nodes[n].data;
+        let growth = end.saturating_sub(self.nodes[n].data.len());
+        if growth != 0 {
+            let used = self.nodes.iter().try_fold(0usize, |total, node| total.checked_add(node.data.len()))?;
+            if used.checked_add(growth)? > MAX_LINKED_BYTES { return None; }
+        }
+        let data = self.nodes[n].data.unique()?;
         if end > data.len() {
             data.try_reserve(end - data.len()).ok()?;
             data.resize(end, 0);
         }
         data[start..end].copy_from_slice(bytes);
+        if !bytes.is_empty() {
+            let now = timestamp();
+            self.nodes[n].times[1] = now;
+            self.nodes[n].times[3] = now;
+        }
         self.files[f].offset = end;
         Some(bytes.len())
     }
@@ -482,5 +665,58 @@ impl Vfs {
     pub fn trim(&mut self) {
         self.nodes.shrink_to_fit();
         self.files.shrink_to_fit();
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    fn empty() -> Vfs {
+        let mut fs = Vfs { nodes: Vec::new(), files: Vec::new(), next: 1 };
+        fs.insert(Path::parse(b"/").unwrap(), true, 0, 0, 0o755).unwrap();
+        fs
+    }
+
+    #[test]
+    fn snapshot_mutation_fuzz_is_atomic() {
+        let mut source = empty();
+        source.mount_data(&[]).unwrap();
+        let root = Credentials { uid: 0, gid: 0 };
+        let file = source.open(b"/data/file", root, READ | WRITE | CREATE, 0o640).unwrap();
+        source.write(file, b"sample data").unwrap();
+        let snapshot = source.data_snapshot(4096).unwrap();
+        let mut seed = 0x1278_456a_d930_ffffu64;
+        for i in 0..15_000 {
+            let mut input = snapshot.clone();
+            for _ in 0..1 + i % 4 {
+                seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                let at = seed as usize % input.len();
+                input[at] ^= (seed >> 32) as u8 | 1;
+            }
+            if i % 3 == 0 { input.truncate(seed as usize % (input.len() + 1)); }
+            let mut fs = empty();
+            if fs.mount_data(&input).is_none() {
+                assert_eq!(fs.nodes.len(), 1);
+            } else {
+                let saved = fs.data_snapshot(4096).unwrap();
+                assert!(empty().mount_data(&saved).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn traversal_and_group_permissions() {
+        let mut fs = empty();
+        fs.mount_data(&[]).unwrap();
+        let root = Credentials { uid: 0, gid: 0 };
+        let group = Credentials { uid: 1000, gid: 1234 };
+        fs.mkdir(b"/data/private", root, 0o700).unwrap();
+        let fd = fs.open(b"/data/file", root, CREATE | WRITE, 0o640).unwrap();
+        fs.set_group(b"/data/file", root, 1234).unwrap();
+        assert!(fs.open(b"/data/file", group, READ, 0).is_some());
+        assert!(fs.open(b"/data/file", group, WRITE, 0).is_none());
+        assert!(fs.open(b"/data/private/../file", group, READ, 0).is_none());
+        assert!(fs.write(fd, b"x").is_some());
     }
 }

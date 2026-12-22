@@ -14,10 +14,13 @@ use core::{
 };
 
 const PAGE: usize = 4096;
+const LARGE: usize = 1 << 21;
+const LARGE_PAGES: usize = LARGE / PAGE;
 const MASK: u64 = 0x000f_ffff_ffff_f000;
 const NX: u64 = 1 << 63;
 const STACK_TOP: usize = 0x0000_7fff_ffff_f000;
 const STACK_PAGES: usize = 4;
+pub const STACK_BYTES: usize = STACK_PAGES * PAGE;
 const STACK_STRIDE: usize = (STACK_PAGES + 1) * PAGE;
 const MAP_BASE: usize = 0x0000_0001_0000_0000;
 const MAP_END: usize = 0x0000_6000_0000_0000;
@@ -28,7 +31,7 @@ static PRESSURE_DENIALS: AtomicU64 = AtomicU64::new(0);
 
 /// Keep a small physical reserve available for kernel work and process cleanup.
 pub fn pressure_statistics() -> [u64; 3] {
-    let allocator = unsafe { &*ptr::addr_of!(crate::PAGE_ALLOCATOR) };
+    let allocator = crate::PAGE_ALLOCATOR.lock();
     let reserve =
         (allocator.managed_bytes() / 32).clamp(16 * PAGE as u64, 1 << 20) & !(PAGE as u64 - 1);
     [
@@ -42,11 +45,20 @@ pub fn pressure_statistics() -> [u64; 3] {
 struct Region {
     start: usize,
     end: usize,
+    readable: bool,
     writable: bool,
     executable: bool,
     stack: Option<usize>,
     anonymous: bool,
     shared: bool,
+    file: Option<usize>,
+}
+
+#[derive(Clone)]
+struct FileMapping {
+    start: usize,
+    offset: usize,
+    data: crate::vfs::FileBytes,
 }
 
 struct SharedFrame {
@@ -72,10 +84,12 @@ impl FrameRef {
 
 impl Clone for FrameRef {
     fn clone(&self) -> Self {
-        let old = unsafe { self.0.as_ref() }
+        unsafe { self.0.as_ref() }
             .references
-            .fetch_add(1, Ordering::Relaxed);
-        assert!(old < usize::MAX / 2, "frame reference overflow");
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n > 0 && n < usize::MAX / 2).then(|| n + 1)
+            })
+            .expect("invalid frame reference count");
         Self(self.0)
     }
 }
@@ -83,12 +97,15 @@ impl Clone for FrameRef {
 impl Drop for FrameRef {
     fn drop(&mut self) {
         let frame = unsafe { self.0.as_ref() };
-        if frame.references.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let allocator = unsafe { &mut *ptr::addr_of_mut!(crate::PAGE_ALLOCATOR) };
+        let old = frame.references.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .expect("frame reference underflow");
+        if old == 1 {
+            let mut allocator = crate::PAGE_ALLOCATOR.lock();
             assert!(
                 allocator.free_page(frame.physical).is_ok(),
                 "invalid shared frame release"
             );
+            drop(allocator);
             unsafe { dealloc(self.0.as_ptr().cast(), Layout::new::<SharedFrame>()) };
         }
     }
@@ -100,17 +117,26 @@ struct Mapping {
     shared: Option<FrameRef>,
 }
 
+struct LargeMapping {
+    address: usize,
+    split_table: u64,
+}
+
 pub struct AddressSpace {
     root: u64,
     kernel_root: u64,
     nx: u64,
+    stack_top: usize,
+    map_base: usize,
     owned: Vec<u64>,
     regions: Vec<Region>,
+    file_maps: Vec<Option<FileMapping>>,
     mappings: Vec<Mapping>,
+    large: Vec<LargeMapping>,
 }
 
 fn allocate(window: &mut Window) -> Result<u64, ()> {
-    let allocator = unsafe { &mut *ptr::addr_of_mut!(crate::PAGE_ALLOCATOR) };
+    let mut allocator = crate::PAGE_ALLOCATOR.lock();
     let page = allocator.allocate_page(PHYSICAL_ADDRESS_LIMIT).ok_or(())?;
     if let Some(p) = window.map_ram_page(0, page) {
         unsafe { ptr::write_bytes(p, 0, PAGE) };
@@ -134,13 +160,27 @@ fn put(table: u64, index: usize, value: u64, window: &mut Window) -> Result<(), 
 
 impl AddressSpace {
     fn new(kernel_root: u64) -> Result<Self, ()> {
+        // A failed hardware random request leaves the legacy layout intact.
+        // Each offset uses 18 random bits at page granularity.
+        let mut entropy = [0u8; 8];
+        let randomized = crate::security::random(&mut entropy).is_some();
+        let stack_offset = if randomized {
+            (u32::from_le_bytes(entropy[..4].try_into().unwrap()) as usize & 0x3ffff) * PAGE
+        } else { 0 };
+        let map_offset = if randomized {
+            (u32::from_le_bytes(entropy[4..].try_into().unwrap()) as usize & 0x3ffff) * PAGE
+        } else { 0 };
         let mut space = Self {
             root: 0,
             kernel_root,
             nx: if nx_enabled() { NX } else { 0 },
+            stack_top: STACK_TOP - stack_offset,
+            map_base: MAP_BASE + map_offset,
             owned: Vec::new(),
             regions: Vec::new(),
+            file_maps: Vec::new(),
             mappings: Vec::new(),
+            large: Vec::new(),
         };
         let mut window = Window::install(kernel_root).ok_or(())?;
         space.root = space.page(&mut window)?;
@@ -177,7 +217,7 @@ impl AddressSpace {
             .position(|&p| p == page)
             .expect("owned user page");
         self.owned.swap_remove(index);
-        let allocator = unsafe { &mut *ptr::addr_of_mut!(crate::PAGE_ALLOCATOR) };
+        let mut allocator = crate::PAGE_ALLOCATOR.lock();
         assert!(
             allocator.free_page(page).is_ok(),
             "invalid user page release"
@@ -210,6 +250,138 @@ impl AddressSpace {
             return Err(());
         }
         Ok((table, index))
+    }
+
+    fn directory(&mut self, address: usize, window: &mut Window) -> Result<(u64, usize), ()> {
+        if address & (LARGE - 1) != 0 || address >= 0x0000_8000_0000_0000 {
+            return Err(());
+        }
+        let mut table = self.root;
+        for index in [(address >> 39) & 511, (address >> 30) & 511] {
+            let value = entry(table, index, window)?;
+            let child = if value & 1 == 0 {
+                let child = self.page(window)?;
+                put(table, index, child | 7, window)?;
+                child
+            } else {
+                if value & 0x84 != 4 {
+                    return Err(());
+                }
+                value & MASK
+            };
+            table = child;
+        }
+        Ok((table, (address >> 21) & 511))
+    }
+
+    /// Replace a large PDE with its preallocated 4 KiB page table.
+    /// Fork, partial unmapping and kernel copies use the ordinary PTE path.
+    fn split_large(&mut self, address: usize, window: &mut Window) -> Result<(), ()> {
+        let base = address & !(LARGE - 1);
+        let Some(index) = self.large.iter().position(|m| m.address == base) else {
+            return Ok(());
+        };
+        let table = self.large[index].split_table;
+        let (directory, slot) = self.directory(base, window)?;
+        let value = entry(directory, slot, window)?;
+        if value & 0x85 != 0x85 {
+            return Err(());
+        }
+        let physical = (value & MASK) & !(LARGE as u64 - 1);
+        let flags = value & !MASK & !0x80;
+        let page = window.map_ram_page(0, table).ok_or(())?.cast::<u64>();
+        for i in 0..LARGE_PAGES {
+            unsafe {
+                page.add(i)
+                    .write_volatile(physical + (i * PAGE) as u64 | flags)
+            };
+        }
+        put(directory, slot, table | 7, window)?;
+        self.large.swap_remove(index);
+        Ok(())
+    }
+
+    /// Commit one private, non-executable 2 MiB page. Fragmentation may
+    /// prevent allocation even when sufficient individual pages are free.
+    pub fn map_large(&mut self, writable: bool) -> Result<usize, ()> {
+        let mut start = self.map_base.checked_add(LARGE - 1).ok_or(())? & !(LARGE - 1);
+        loop {
+            let end = start
+                .checked_add(LARGE)
+                .filter(|&end| end <= MAP_END)
+                .ok_or(())?;
+            if let Some(region) = self.regions.iter().find(|r| start < r.end && end > r.start) {
+                start = region.end.checked_add(LARGE - 1).ok_or(())? & !(LARGE - 1);
+                continue;
+            }
+            break;
+        }
+        self.regions.try_reserve(1).map_err(|_| ())?;
+        self.large.try_reserve(1).map_err(|_| ())?;
+        self.mappings.try_reserve(LARGE_PAGES).map_err(|_| ())?;
+        self.owned.try_reserve(LARGE_PAGES + 3).map_err(|_| ())?;
+        let mut window = Window::install(self.kernel_root).ok_or(())?;
+        let (directory, slot) = self.directory(start, &mut window)?;
+        if entry(directory, slot, &mut window)? & 1 != 0 {
+            return Err(());
+        }
+        let [free, reserve, _] = pressure_statistics();
+        if free < reserve + LARGE as u64 {
+            PRESSURE_DENIALS.fetch_add(1, Ordering::Relaxed);
+            return Err(());
+        }
+        let physical = crate::PAGE_ALLOCATOR.lock().allocate_large_page().ok_or(())?;
+        let free_large = || {
+            let mut allocator = crate::PAGE_ALLOCATOR.lock();
+            for i in 0..LARGE_PAGES {
+                assert!(allocator.free_page(physical + (i * PAGE) as u64).is_ok());
+            }
+        };
+        for i in 0..LARGE_PAGES {
+            let Some(page) = window.map_ram_page(0, physical + (i * PAGE) as u64) else {
+                free_large();
+                return Err(());
+            };
+            unsafe { ptr::write_bytes(page, 0, PAGE) };
+        }
+        let table = match self.page(&mut window) {
+            Ok(table) => table,
+            Err(()) => {
+                free_large();
+                return Err(());
+            }
+        };
+        let flags = 0x85 | if writable { 2 } else { 0 } | self.nx;
+        if put(directory, slot, physical | flags, &mut window).is_err() {
+            self.release(table);
+            free_large();
+            return Err(());
+        }
+        for i in 0..LARGE_PAGES {
+            let page = physical + (i * PAGE) as u64;
+            self.owned.push(page);
+            self.mappings.push(Mapping {
+                address: start + i * PAGE,
+                physical: page,
+                shared: None,
+            });
+        }
+        self.large.push(LargeMapping {
+            address: start,
+            split_table: table,
+        });
+        self.regions.push(Region {
+            start,
+            end: start + LARGE,
+            readable: true,
+            writable,
+            executable: false,
+            stack: None,
+            anonymous: true,
+            shared: false,
+            file: None,
+        });
+        Ok(start)
     }
 
     fn map_page(
@@ -273,6 +445,7 @@ impl AddressSpace {
     }
 
     fn unmap_page(&mut self, address: usize, window: &mut Window) {
+        self.split_large(address, window).expect("large page split");
         let Ok((tables, indices)) = self.walk(address, window) else {
             return;
         };
@@ -332,11 +505,13 @@ impl AddressSpace {
             space.regions.push(Region {
                 start,
                 end,
+                readable: true,
                 writable,
                 executable,
                 stack: None,
                 anonymous: false,
                 shared: false,
+                file: None,
             });
         }
         Ok((space, entry_point as usize))
@@ -350,15 +525,29 @@ impl AddressSpace {
         (self.owned.len() + self.mappings.iter().filter(|m| m.shared.is_some()).count()) * PAGE
     }
 
+    /// Total user virtual memory reserved, including untouched demand pages.
+    pub fn reserved_bytes(&self) -> usize {
+        self.regions.iter().map(|r| r.end - r.start).sum()
+    }
+
     /// Clone page tables, sharing read-only and explicitly shared pages.
     /// Writable private pages become copy-on-write in both address spaces.
     pub fn fork(&mut self) -> Result<Self, ()> {
+        let mut window = Window::install(self.kernel_root).ok_or(())?;
+        while let Some(mapping) = self.large.first() {
+            self.split_large(mapping.address, &mut window)?;
+        }
         let mut child = Self::new(self.kernel_root)?;
+        // Fork preserves virtual addresses until an exec creates a new space.
+        child.stack_top = self.stack_top;
+        child.map_base = self.map_base;
         child
             .regions
             .try_reserve(self.regions.len())
             .map_err(|_| ())?;
         child.regions.extend_from_slice(&self.regions);
+        child.file_maps.try_reserve(self.file_maps.len()).map_err(|_| ())?;
+        child.file_maps.extend(self.file_maps.iter().cloned());
         let mut window = Window::install(self.kernel_root).ok_or(())?;
         for i in 0..self.mappings.len() {
             let address = self.mappings[i].address;
@@ -397,7 +586,7 @@ impl AddressSpace {
 
     pub fn stack(&mut self, slot: usize) -> Result<usize, ()> {
         let displacement = slot.checked_mul(STACK_STRIDE).ok_or(())?;
-        let top = STACK_TOP.checked_sub(displacement).ok_or(())?;
+        let top = self.stack_top.checked_sub(displacement).ok_or(())?;
         let start = top.checked_sub(STACK_PAGES * PAGE).ok_or(())?;
         if start < 0x0000_7000_0000_0000
             || self.regions.iter().any(|r| start < r.end && top > r.start)
@@ -417,11 +606,13 @@ impl AddressSpace {
         self.regions.push(Region {
             start,
             end: top,
+            readable: true,
             writable: true,
             executable: false,
             stack: Some(slot),
             anonymous: false,
             shared: false,
+            file: None,
         });
         Ok(top)
     }
@@ -448,7 +639,7 @@ impl AddressSpace {
             return Err(());
         }
         let length = length.checked_add(PAGE - 1).ok_or(())? & !(PAGE - 1);
-        let mut start = MAP_BASE;
+        let mut start = self.map_base;
         loop {
             let end = start
                 .checked_add(length)
@@ -462,11 +653,13 @@ impl AddressSpace {
             self.regions.push(Region {
                 start,
                 end,
+                readable: true,
                 writable,
                 executable: false,
                 stack: None,
                 anonymous: true,
                 shared,
+                file: None,
             });
             // Shared ranges are committed before fork so both processes inherit
             // the same backing even when neither has touched the range.
@@ -486,43 +679,174 @@ impl AddressSpace {
         }
     }
 
-    /// Remove an entire anonymous reservation or a page-aligned part of it.
-    pub fn unmap_anonymous(&mut self, start: usize, length: usize) -> Result<(), ()> {
+    /// Reserve a private view of a readable file version. Pages are copied on first use.
+    pub fn map_file(
+        &mut self,
+        data: crate::vfs::FileBytes,
+        offset: usize,
+        length: usize,
+    ) -> Result<usize, ()> {
+        if offset & (PAGE - 1) != 0 || length == 0 || length > MAX_MAP_BYTES {
+            return Err(());
+        }
+        let rounded = length.checked_add(PAGE - 1).ok_or(())? & !(PAGE - 1);
+        let file_end = data.len().checked_add(PAGE - 1).ok_or(())? & !(PAGE - 1);
+        if offset.checked_add(rounded).ok_or(())? > file_end {
+            return Err(());
+        }
+        let slot = match self.file_maps.iter().position(Option::is_none) {
+            Some(slot) => slot,
+            None => {
+                self.file_maps.try_reserve(1).map_err(|_| ())?;
+                self.file_maps.len()
+            }
+        };
+        let start = self.map_anonymous(length, false, false)?;
+        self.regions.last_mut().ok_or(())?.file = Some(slot);
+        let mapping = Some(FileMapping { start, offset, data });
+        if slot == self.file_maps.len() {
+            self.file_maps.push(mapping);
+        } else {
+            self.file_maps[slot] = mapping;
+        }
+        Ok(start)
+    }
+
+    fn anonymous_range(&self, start: usize, length: usize) -> Result<usize, ()> {
         if start & (PAGE - 1) != 0 || length == 0 {
             return Err(());
         }
         let length = length.checked_add(PAGE - 1).ok_or(())? & !(PAGE - 1);
         let end = start.checked_add(length).ok_or(())?;
-        let index = self
-            .regions
-            .iter()
-            .position(|r| r.anonymous && start >= r.start && end <= r.end)
-            .ok_or(())?;
-        let region = self.regions[index];
-        if start > region.start && end < region.end {
-            self.regions.try_reserve(1).map_err(|_| ())?;
+        let mut cursor = start;
+        while cursor < end {
+            let region = self
+                .regions
+                .iter()
+                .find(|r| r.anonymous && r.start <= cursor && cursor < r.end)
+                .ok_or(())?;
+            cursor = region.end.min(end);
         }
+        Ok(end)
+    }
+
+    /// Remove page-aligned anonymous ranges, including ranges split by protection changes.
+    pub fn unmap_anonymous(&mut self, start: usize, length: usize) -> Result<(), ()> {
+        let end = self.anonymous_range(start, length)?;
+        self.regions.try_reserve(2).map_err(|_| ())?;
         let mut window = Window::install(self.kernel_root).ok_or(())?;
         for page in (start..end).step_by(PAGE) {
             self.unmap_page(page, &mut window);
         }
-        self.regions.swap_remove(index);
-        if region.start < start {
-            self.regions.push(Region {
-                end: start,
-                ..region
-            });
+        let mut cursor = start;
+        while cursor < end {
+            let index = self
+                .regions
+                .iter()
+                .position(|r| r.anonymous && r.start <= cursor && cursor < r.end)
+                .ok_or(())?;
+            let region = self.regions.swap_remove(index);
+            let next = region.end.min(end);
+            if region.start < cursor {
+                self.regions.push(Region {
+                    end: cursor,
+                    ..region
+                });
+            }
+            if next < region.end {
+                self.regions.push(Region {
+                    start: next,
+                    ..region
+                });
+            }
+            cursor = next;
         }
-        if end < region.end {
-            self.regions.push(Region {
-                start: end,
-                ..region
-            });
+        for (slot, mapping) in self.file_maps.iter_mut().enumerate() {
+            if mapping.is_some() && !self.regions.iter().any(|r| r.file == Some(slot)) {
+                *mapping = None;
+            }
         }
         Ok(())
     }
 
-    /// Resolve demand-zero and copy-on-write faults.
+    /// Change access to anonymous pages. Executable anonymous memory is never allowed.
+    /// A private page shared through fork remains copy-on-write when made writable.
+    pub fn protect_anonymous(
+        &mut self,
+        start: usize,
+        length: usize,
+        access: u64,
+    ) -> Result<(), ()> {
+        if !matches!(access, 0 | 1 | 3) {
+            return Err(());
+        }
+        let end = self.anonymous_range(start, length)?;
+        self.regions.try_reserve(2).map_err(|_| ())?;
+        let mut window = Window::install(self.kernel_root).ok_or(())?;
+        for i in 0..self.mappings.len() {
+            let address = self.mappings[i].address;
+            if address < start || address >= end {
+                continue;
+            }
+            let shared = self
+                .regions
+                .iter()
+                .find(|r| r.start <= address && address < r.end)
+                .ok_or(())?
+                .shared;
+            self.split_large(address, &mut window)?;
+            let (tables, indices) = self.walk(address, &mut window)?;
+            let leaf = entry(tables[3], indices[3], &mut window)?;
+            if leaf & 1 == 0 {
+                return Err(());
+            }
+            let mut flags = leaf & !(2 | 4 | COW);
+            if access & 1 != 0 {
+                flags |= 4;
+            }
+            if access & 2 != 0 {
+                if !shared && self.mappings[i].shared.is_some() {
+                    flags |= COW;
+                } else {
+                    flags |= 2;
+                }
+            }
+            put(tables[3], indices[3], flags, &mut window)?;
+        }
+        let mut cursor = start;
+        while cursor < end {
+            let index = self
+                .regions
+                .iter()
+                .position(|r| r.anonymous && r.start <= cursor && cursor < r.end)
+                .ok_or(())?;
+            let region = self.regions.swap_remove(index);
+            let next = region.end.min(end);
+            if region.start < cursor {
+                self.regions.push(Region {
+                    end: cursor,
+                    ..region
+                });
+            }
+            self.regions.push(Region {
+                start: cursor,
+                end: next,
+                readable: access & 1 != 0,
+                writable: access & 2 != 0,
+                ..region
+            });
+            if next < region.end {
+                self.regions.push(Region {
+                    start: next,
+                    ..region
+                });
+            }
+            cursor = next;
+        }
+        Ok(())
+    }
+
+    /// Resolve demand-zero, file-backed and copy-on-write faults.
     pub fn resolve_fault(&mut self, address: usize, error: u64) -> bool {
         if error & (1 << 4) != 0 {
             return false;
@@ -590,7 +914,10 @@ impl AddressSpace {
             .regions
             .iter()
             .find(|r| {
-                r.anonymous && (r.start..r.end).contains(&address) && (error & 2 == 0 || r.writable)
+                r.anonymous
+                    && r.readable
+                    && (r.start..r.end).contains(&address)
+                    && (error & 2 == 0 || r.writable)
             })
             .copied()
         else {
@@ -600,8 +927,28 @@ impl AddressSpace {
             Some(w) => w,
             None => return false,
         };
-        self.map_page(page, region.writable, false, &mut window)
-            .is_ok()
+        let Ok(physical) = self.map_page(page, region.writable, false, &mut window) else {
+            return false;
+        };
+        if let Some(slot) = region.file {
+            let Some(mapping) = self.file_maps.get(slot).and_then(Option::as_ref) else {
+                self.unmap_page(page, &mut window);
+                return false;
+            };
+            let Some(offset) = page.checked_sub(mapping.start).and_then(|n| n.checked_add(mapping.offset)) else {
+                self.unmap_page(page, &mut window);
+                return false;
+            };
+            if offset < mapping.data.len() {
+                let count = PAGE.min(mapping.data.len() - offset);
+                let Some(target) = window.map_ram_page(0, physical) else {
+                    self.unmap_page(page, &mut window);
+                    return false;
+                };
+                unsafe { ptr::copy_nonoverlapping(mapping.data.as_ptr().add(offset), target, count) };
+            }
+        }
+        true
     }
 
     pub fn executable(&self, address: usize) -> bool {
@@ -617,9 +964,16 @@ impl AddressSpace {
         let Some(end) = address.checked_add(length) else {
             return false;
         };
-        self.regions
-            .iter()
-            .any(|r| address >= r.start && end <= r.end && (!write || r.writable))
+        let mut cursor = address;
+        while cursor < end {
+            let Some(region) = self.regions.iter().find(|r| {
+                r.start <= cursor && cursor < r.end && r.readable && (!write || r.writable)
+            }) else {
+                return false;
+            };
+            cursor = region.end.min(end);
+        }
+        true
     }
 
     fn copy(
@@ -636,6 +990,7 @@ impl AddressSpace {
         let mut done = 0;
         while done < length {
             let at = address + done;
+            self.split_large(at, &mut window)?;
             let present = self
                 .walk(at, &mut window)
                 .ok()
@@ -681,7 +1036,7 @@ impl AddressSpace {
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
-        let allocator = unsafe { &mut *ptr::addr_of_mut!(crate::PAGE_ALLOCATOR) };
+        let mut allocator = crate::PAGE_ALLOCATOR.lock();
         for page in self.owned.drain(..).rev() {
             assert!(
                 allocator.free_page(page).is_ok(),

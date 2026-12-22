@@ -43,6 +43,21 @@ impl Frame {
             ..Self::default()
         }
     }
+
+    /// Only architectural user state may be restored by IRET. In particular,
+    /// IOPL, NT, VM, RF, TF and AC are never restored from a saved frame.
+    pub fn prepare_user_return(&mut self, space: &crate::process_vm::AddressSpace) -> bool {
+        const USER_FLAGS: u64 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6)
+            | (1 << 7) | (1 << 10) | (1 << 11);
+        if self.cs != 0x2b || self.ss != 0x33
+            || !space.executable(self.rip as usize)
+            || self.rsp == 0 || !space.valid(self.rsp as usize - 1, 1, true)
+        {
+            return false;
+        }
+        self.flags = (self.flags & USER_FLAGS) | 0x202;
+        true
+    }
 }
 
 // Standard XSAVE layout for x87, SSE and AVX. The AVX component is checked

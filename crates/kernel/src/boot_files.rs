@@ -6,6 +6,10 @@
 
 #[cfg(target_arch = "x86_64")]
 use aunivra_boot_protocol::BootInfo;
+#[cfg(target_arch = "x86_64")]
+use alloc::vec::Vec;
+#[cfg(target_arch = "x86_64")]
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 const SECTOR: usize = 512;
 const MAX_DIRECTORY_CLUSTERS: u32 = 256;
 pub const MAX_FILE_BYTES: usize = 64 * 1024;
@@ -14,9 +18,9 @@ const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR;
 #[cfg(target_arch = "x86_64")]
 static mut INIT_FILE: [u8; MAX_FILE_BYTES] = [0; MAX_FILE_BYTES];
 #[cfg(target_arch = "x86_64")]
-static mut INIT_FILE_LENGTH: usize = 0;
+static INIT_FILE_LENGTH: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_arch = "x86_64")]
-static mut PROGRAM_FILE: [u8; MAX_FILE_BYTES] = [0; MAX_FILE_BYTES];
+static INIT_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -436,6 +440,8 @@ impl Volume {
 
 #[cfg(target_arch = "x86_64")]
 pub fn load_init(info: &BootInfo) -> Option<&'static [u8]> {
+    if INIT_ATTEMPTED.swap(true, Ordering::AcqRel) { return None; }
+    // SAFETY: this function writes the boot buffer once, before publishing its length.
     let image = unsafe { &mut *core::ptr::addr_of_mut!(INIT_FILE) };
     if info.user_image_physical != 0 || info.user_image_size != 0 {
         if info.user_image_physical == 0
@@ -456,29 +462,45 @@ pub fn load_init(info: &BootInfo) -> Option<&'static [u8]> {
                 image.as_mut_ptr(),
                 info.user_image_size as usize,
             );
-            INIT_FILE_LENGTH = info.user_image_size as usize;
         }
+        #[cfg(feature = "verified-boot")]
+        if !crate::verified_programs::init_allowed(&image[..info.user_image_size as usize]) {
+            crate::serial_line("AUNIVRA: INIT_AUTHENTICATION_FAILED");
+            return None;
+        }
+        INIT_FILE_LENGTH.store(info.user_image_size as usize, Ordering::Release);
         return Some(&image[..info.user_image_size as usize]);
     }
     let volume = Volume::open().ok()?;
     let length = volume.read_file(b"/AUNIVRA/INIT.ELF", image).ok()?;
-    unsafe {
-        INIT_FILE_LENGTH = length;
+    #[cfg(feature = "verified-boot")]
+    if !crate::verified_programs::init_allowed(&image[..length]) {
+        crate::serial_line("AUNIVRA: INIT_AUTHENTICATION_FAILED");
+        return None;
     }
+    INIT_FILE_LENGTH.store(length, Ordering::Release);
     Some(&image[..length])
 }
 
 #[cfg(target_arch = "x86_64")]
-pub fn load_program(path: &[u8]) -> Result<&'static [u8], Error> {
-    let image = unsafe { &mut *core::ptr::addr_of_mut!(PROGRAM_FILE) };
+pub fn load_program(path: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut image = Vec::new();
+    image.try_reserve_exact(MAX_FILE_BYTES).map_err(|_| Error::TooLarge)?;
+    image.resize(MAX_FILE_BYTES, 0);
     let volume = Volume::open()?;
-    let length = volume.read_file(path, image)?;
-    Ok(&image[..length])
+    let length = volume.read_file(path, &mut image)?;
+    image.truncate(length);
+    #[cfg(feature = "verified-boot")]
+    if !crate::verified_programs::allowed(&image) {
+        crate::serial_line("AUNIVRA: PROGRAM_AUTHENTICATION_FAILED");
+        return Err(Error::InvalidPath);
+    }
+    Ok(image)
 }
 
 #[cfg(target_arch = "x86_64")]
 pub fn cached_init() -> Option<&'static [u8]> {
-    let length = unsafe { INIT_FILE_LENGTH };
+    let length = INIT_FILE_LENGTH.load(Ordering::Acquire);
     (length != 0).then(|| unsafe { &*core::ptr::addr_of!(INIT_FILE) }[..length].as_ref())
 }
 

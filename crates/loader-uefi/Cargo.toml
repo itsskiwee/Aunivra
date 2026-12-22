@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+verified-boot = ["dep:sha2"]
+
 [dependencies]
 aunivra-x86-io = { path = "../x86-io" }
 aunivra-boot-protocol = { path = "../boot-protocol" }
-uefi = { version = "0.41", features = ["alloc", "global_allocator", "panic_handler"] }
+uefi = { version = "=0.41.0", features = ["alloc", "global_allocator", "panic_handler"] }
+sha2 = { version = "=0.10.9", default-features = false, optional = true }

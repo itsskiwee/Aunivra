@@ -153,8 +153,23 @@ impl Window {
         if slot == ROOT_ALIAS_SLOT || physical & (!self.address_mask | 0xfff) != 0 {
             return None;
         }
+        #[cfg(target_arch = "x86_64")]
+        if crate::kernel_protection::is_sealed(physical) {
+            return None;
+        }
         Self::write_entry(slot, physical as usize | flags | self.no_execute);
         Some(BASE + slot * 4096)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn remove_sealed_aliases(&mut self) {
+        for slot in 0..4096 / size_of::<usize>() {
+            // SAFETY: the window table is kernel-owned and contains 512 entries.
+            let entry = unsafe { (&raw const TABLE.0).cast::<usize>().add(slot).read_volatile() };
+            if entry & 1 != 0 && crate::kernel_protection::is_sealed((entry & PAGE_ADDRESS_MASK) as u64) {
+                Self::write_entry(slot, 0);
+            }
+        }
     }
 
     fn write_entry(slot: usize, value: usize) {

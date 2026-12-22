@@ -76,6 +76,7 @@ def build_filesystem_fixture():
         "--uefi-loader", "target/x86_64-unknown-uefi/release/aunivra-loader-uefi.efi",
         "--kernel-elf", "target/x86_64-unknown-none/release/aunivra-kernel",
         "--extra-file", f"SHELL.ELF={ROOT / 'target/x86_64-unknown-none/release/aunivra-user-shell'}",
+        "--extra-file", f"NET.ELF={ROOT / 'target/x86_64-unknown-none/release/aunivra-net'}",
         "--user-elf", "build/INIT.ELF",
         "--extra-file", f"BIGFILE.TXT={large_file}",
         "--extra-file", f"BADCHAIN.BIN={corrupt_file}",
@@ -149,6 +150,7 @@ def build_fat32_fixture():
         "AUNIVRA/KERNEL64.ELF": (ROOT / "target/x86_64-unknown-none/release/aunivra-kernel").read_bytes(),
         "AUNIVRA/INIT.ELF": (BUILD / "INIT.ELF").read_bytes(),
         "AUNIVRA/SHELL.ELF": (ROOT / "target/x86_64-unknown-none/release/aunivra-user-shell").read_bytes(),
+        "AUNIVRA/NET.ELF": (ROOT / "target/x86_64-unknown-none/release/aunivra-net").read_bytes(),
         "AUNIVRA/BIGFILE.TXT": b"x" * 4096,
         "AUNIVRA/BADCHAIN.BIN": b"c" * 1024,
         "AUNIVRA/USERNOTE.TXT": b"Aunivra user shell filesystem test\n",
@@ -299,6 +301,9 @@ def check(mode, qemu, ovmf, image):
             vm.wait(lambda: "KERNEL64.ELF\n" in user_output(vm))
             type_command(vm, "cat usernote.txt")
             vm.wait(lambda: "Aunivra user shell filesystem test\n" in user_output(vm))
+            before_usage = user_output(vm).count("usage: NET.ELF dhcp")
+            type_command(vm, "run net.elf dns invalid example")
+            vm.wait(lambda: user_output(vm).count("usage: NET.ELF dhcp") > before_usage)
             before_child = vm.serial().count("AUNIVRA: USER_MEMORY_RECLAIMED")
             type_command(vm, "run init.elf")
             vm.wait(lambda: "AUNIVRA: USER_OUTPUT AUNIVRA: USER_HELLO\n" in vm.serial())

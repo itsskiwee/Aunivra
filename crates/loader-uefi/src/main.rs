@@ -14,6 +14,9 @@ use uefi::proto::console::gop::{GraphicsOutput, PixelFormat};
 use uefi::proto::media::file::{File, FileAttribute, FileInfo, FileMode};
 use uefi::{cstr16, mem::memory_map::MemoryMap};
 
+#[cfg(feature = "verified-boot")]
+mod verified_boot;
+
 const PAGE_SIZE: u64 = 4096;
 const KERNEL_PHYSICAL_LIMIT: u64 = 0x0400_0000;
 const MAX_KERNEL_IMAGE_BYTES: u64 = 0x0010_0000;
@@ -142,6 +145,11 @@ fn main() -> Status {
 unsafe fn boot_kernel() -> Status {
     use uefi::table::cfg::ConfigTableEntry;
 
+    #[cfg(feature = "verified-boot")]
+    if !verified_boot::firmware_enforcing() {
+        return loader_error("SECURE_BOOT_REQUIRED", Status::SECURITY_VIOLATION);
+    }
+
     let acpi_rsdp_physical = uefi::system::with_config_table(|tables| {
         [ConfigTableEntry::ACPI2_GUID, ConfigTableEntry::ACPI_GUID]
             .iter()
@@ -162,6 +170,12 @@ unsafe fn boot_kernel() -> Status {
         Ok(bytes) => bytes,
         Err((code, status)) => return loader_error(code, status),
     };
+    #[cfg(feature = "verified-boot")]
+    if !verified_boot::kernel_matches(&kernel) {
+        return loader_error("KERNEL_AUTHENTICATION_FAILED", Status::SECURITY_VIOLATION);
+    }
+    #[cfg(feature = "verified-boot")]
+    serial_line("AUNIVRA: KERNEL_AUTHENTICATED");
     uefi::println!("AUNIVRA: KERNEL_FILE_OK");
     let user_image = match read_user_init() {
         Ok(image) => image,
@@ -514,7 +528,7 @@ fn parse_elf(bytes: &[u8]) -> Result<(u64, Vec<Segment>), ElfError> {
         .map_err(|_| ElfError::Truncated)?;
     let phentsize = u16_at(bytes, 54).ok_or(ElfError::Truncated)? as usize;
     let phnum = u16_at(bytes, 56).ok_or(ElfError::Truncated)? as usize;
-    if phentsize < 56 || phnum == 0 || phnum > 128 {
+    if phoff < 64 || phentsize != 56 || phnum == 0 || phnum > 128 {
         return Err(ElfError::NoLoadableSegments);
     }
     let table_end = phoff
@@ -531,7 +545,7 @@ fn parse_elf(bytes: &[u8]) -> Result<(u64, Vec<Segment>), ElfError> {
             .checked_add(i.checked_mul(phentsize).ok_or(ElfError::Truncated)?)
             .ok_or(ElfError::Truncated)?;
         let segment_type = u32_at(bytes, at).ok_or(ElfError::Truncated)?;
-        if segment_type == 2 {
+        if matches!(segment_type, 2 | 3 | 7) {
             return Err(ElfError::UnsupportedFormat);
         }
         if segment_type != 1 {

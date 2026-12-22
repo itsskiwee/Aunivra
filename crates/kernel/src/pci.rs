@@ -70,6 +70,33 @@ pub fn devices() -> Devices {
     scan
 }
 
+/// Scan every bus in PCI segment zero through configuration mechanism 1.
+/// This also finds host bridges outside the bus-zero bridge hierarchy.
+pub fn all_devices() -> Devices {
+    let mut scan = devices();
+    for (index, bus) in scan.buses.iter_mut().enumerate() {
+        *bus = index as u8;
+    }
+    scan.seen.fill(true);
+    scan.count = 256;
+    scan
+}
+
+pub fn report_inventory() {
+    use core::fmt::Write;
+    let mut count = 0usize;
+    let mut output = crate::SerialWriter;
+    for device in all_devices() {
+        if count < 256 {
+            let a = device.address;
+            let _ = writeln!(output, "AUNIVRA: PCI {:02x}:{:02x}.{} vendor={:04x} device={:04x} class={:02x}{:02x}{:02x}",
+                a.bus, a.device, a.function, device.vendor, device.device, device.class, device.subclass, device.interface);
+        }
+        count += 1;
+    }
+    let _ = writeln!(output, "AUNIVRA: PCI_INVENTORY count={} reported={}", count, count.min(256));
+}
+
 impl Devices {
     fn enqueue(&mut self, bus: u8) {
         if !self.seen[bus as usize] && self.count < self.buses.len() {

@@ -322,13 +322,13 @@ impl Shell {
                 graphics::print(format_args!("run: invalid path\n"));
                 return;
             };
-            boot_files::load_program(&path[..path_length(&path)])
+            boot_files::load_program(&path[..path_length(&path)]).map(alloc::borrow::Cow::Owned)
         } else {
-            boot_files::cached_init().ok_or(boot_files::Error::NotFound)
+            boot_files::cached_init().map(alloc::borrow::Cow::Borrowed).ok_or(boot_files::Error::NotFound)
         };
         match image {
             Ok(image) => {
-                if !crate::process::run(image, kernel_root) {
+                if !crate::process::run(&image, kernel_root) {
                     graphics::print(format_args!("run: invalid or unsupported ELF\n"));
                 } else if crate::process::take_interrupted() {
                     graphics::print(format_args!("^C: process interrupted\n"));

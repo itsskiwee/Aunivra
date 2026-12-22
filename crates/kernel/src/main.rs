@@ -7,12 +7,13 @@ const _: &str = include_str!("../linker32.ld");
 #[cfg(target_arch = "x86_64")]
 const _: &str = include_str!("../linker.ld");
 
-use aunivra_boot_protocol::{BootInfo, MemoryRegion, MemoryType};
+use aunivra_boot_protocol::{BootInfo, MemoryRegion, MemoryType, RegionError};
 use aunivra_x86_io::{serial_byte, serial_init};
 use core::{fmt::Write, panic::PanicInfo};
 
 mod acpi;
 mod boot_files;
+mod cpu;
 #[cfg(target_arch = "x86_64")]
 mod descriptors;
 mod emergency_stack;
@@ -36,8 +37,12 @@ extern crate alloc;
 #[cfg(target_arch = "x86_64")]
 mod heap;
 #[cfg(target_arch = "x86_64")]
-mod net;
+mod kernel_protection;
 #[cfg(target_arch = "x86_64")]
+mod hpet;
+#[cfg(target_arch = "x86_64")]
+mod net;
+#[cfg(all(target_arch = "x86_64", feature = "nvme"))]
 mod nvme;
 #[cfg(target_arch = "x86_64")]
 mod pci;
@@ -50,19 +55,28 @@ mod process_context;
 #[cfg(target_arch = "x86_64")]
 mod process_vm;
 #[cfg(target_arch = "x86_64")]
+mod rtc;
+#[cfg(target_arch = "x86_64")]
 mod security;
 #[cfg(target_arch = "x86_64")]
-mod startup;
+mod security_audit;
+#[cfg(all(target_arch = "x86_64", feature = "verified-boot"))]
+mod verified_programs;
 #[cfg(target_arch = "x86_64")]
+mod startup;
 mod sync;
 #[cfg(target_arch = "x86_64")]
 mod vfs;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "virtio-blk"))]
 mod virtio_blk;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "virtio-net"))]
+mod virtio_net;
+#[cfg(all(target_arch = "x86_64", not(feature = "virtio-net")))]
+#[path = "virtio_net_disabled.rs"]
 mod virtio_net;
 
-static mut PAGE_ALLOCATOR: page_allocator::PageAllocator = page_allocator::PageAllocator::new();
+static PAGE_ALLOCATOR: sync::SpinLock<page_allocator::PageAllocator> =
+    sync::SpinLock::new(page_allocator::PageAllocator::new());
 
 #[unsafe(no_mangle)]
 extern "C" fn _start(boot_info: *const BootInfo) -> ! {
@@ -70,12 +84,25 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     serial_line("AUNIVRA: KERNEL_ENTRY");
     idt::install();
     serial_line("AUNIVRA: IDT_READY");
-    // SAFETY: the loader passes a pointer to a live, initialized BootInfo page.
-    let info = unsafe { &*boot_info };
-    if info.magic == aunivra_boot_protocol::BOOT_INFO_MAGIC
-        && info.version == aunivra_boot_protocol::BOOT_INFO_VERSION
-        && info.structure_size as usize == core::mem::size_of::<BootInfo>()
+    cpu::report();
+    if cfg!(feature = "test-machine-check") {
+        // Exercise the fatal vector path without fabricating hardware bank data.
+        unsafe { core::arch::asm!("int 0x12", options(nostack)); }
+        halt();
+    }
+    // The loader must place BootInfo in the bootstrap identity mapping.
+    let info_address = boot_info as usize as u64;
+    let identity_limit = if cfg!(target_arch = "x86_64") { 0x1_0000_0000 } else { 0x0040_0000 };
+    if info_address == 0 || info_address % core::mem::align_of::<BootInfo>() as u64 != 0
+        || info_address.checked_add(core::mem::size_of::<BootInfo>() as u64)
+            .is_none_or(|end| end > identity_limit)
     {
+        serial_line("AUNIVRA: BOOT_INFO_INVALID");
+        halt();
+    }
+    // SAFETY: the loader passes a live, initialized BootInfo in that mapping.
+    let info = unsafe { &*boot_info };
+    if info.valid_header() {
         serial_line("AUNIVRA: BOOT_INFO_OK");
     } else {
         serial_line("AUNIVRA: BOOT_INFO_INVALID");
@@ -86,6 +113,12 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     }
     if !report_memory_map(info) {
         halt();
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _ = writeln!(SerialWriter, "AUNIVRA: BOOT_INVENTORY acpi={} framebuffer={} memory_regions={}",
+            u8::from(info.acpi_rsdp_physical != 0), u8::from(info.framebuffer_size != 0), info.memory_map_count);
+        pci::report_inventory();
     }
     #[cfg(feature = "test-allocator")]
     {
@@ -99,28 +132,30 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     }
     let memory_map = info.memory_map_physical as *const MemoryRegion;
     // SAFETY: the map was validated and is identity mapped until the kernel
-    // removes the low mapping below. The allocator is initialized before IRQs
-    // and is only accessed by the kernel main path.
-    let allocator = unsafe { &mut *core::ptr::addr_of_mut!(PAGE_ALLOCATOR) };
+    // removes the low mapping below. The allocator is protected by its lock.
     // SAFETY: report_memory_map validated the map bounds and region ordering.
     let regions =
         unsafe { core::slice::from_raw_parts(memory_map, info.memory_map_count as usize) };
-    if allocator.initialize(regions).is_err() {
+    if PAGE_ALLOCATOR.lock().initialize(regions).is_err() {
         panic!("physical page allocator initialization failed");
     }
+    let (free, reclaimable, managed) = {
+        let allocator = PAGE_ALLOCATOR.lock();
+        (allocator.free_bytes(), allocator.reclaimable_bytes(), allocator.managed_bytes())
+    };
     serial_write("AUNIVRA: PAGE_ALLOCATOR_READY usable=0x");
-    serial_hex(allocator.free_bytes());
+    serial_hex(free);
     serial_write(" reclaimable=0x");
-    serial_hex(allocator.reclaimable_bytes());
+    serial_hex(reclaimable);
     serial_write(" managed=0x");
-    serial_hex(allocator.managed_bytes());
+    serial_hex(managed);
     serial_write("\n");
     let root_physical = info.page_table_root_physical;
     validate_paging_root(root_physical);
     let kernel_bytes = info.kernel_size.div_ceil(4096) * 4096;
     let stack_bytes = info.stack_size;
     let framebuffer_format = info.framebuffer_format;
-    let graphics_enabled = graphics::initialize(info, root_physical, allocator);
+    let graphics_enabled = graphics::initialize(info, root_physical, &mut *PAGE_ALLOCATOR.lock());
     if graphics_enabled {
         serial_line("AUNIVRA: FRAMEBUFFER_READY");
         if !graphics::pixel_format_self_check() {
@@ -148,14 +183,19 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
             } * 8) as u64,
         );
         serial_write(" allocator_live=0x");
-        serial_hex(allocator.allocated_bytes());
+        serial_hex(PAGE_ALLOCATOR.lock().allocated_bytes());
         serial_write("\n");
     } else {
         serial_line("AUNIVRA: FRAMEBUFFER_UNAVAILABLE");
     }
-    storage::initialize(root_physical, allocator);
+    storage::initialize(root_physical, &mut *PAGE_ALLOCATOR.lock());
     #[cfg(target_arch = "x86_64")]
     let user_image = boot_files::load_init(info);
+    #[cfg(all(target_arch = "x86_64", feature = "verified-boot"))]
+    if user_image.is_none() {
+        serial_line("AUNIVRA: VERIFIED_INIT_REQUIRED");
+        halt();
+    }
     #[cfg(target_arch = "x86_64")]
     if user_image.is_some() {
         serial_line("AUNIVRA: USER_FILE_LOADED");
@@ -164,7 +204,13 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     }
     let apic = if info.acpi_rsdp_physical != 0 {
         firmware_mapping::Window::install(root_physical).and_then(|mut window| {
-            if let Some(madt) = acpi::discover(&mut window, regions, info.acpi_rsdp_physical) {
+            if let Some((madt, hpet)) = acpi::discover(&mut window, regions, info.acpi_rsdp_physical) {
+                #[cfg(target_arch = "x86_64")]
+                if hpet.is_some_and(|address| hpet::initialize(&mut window, address)) {
+                    serial_line("AUNIVRA: HPET_READY");
+                }
+                #[cfg(target_arch = "x86")]
+                let _ = hpet;
                 Some((window, madt))
             } else {
                 window.remove();
@@ -175,28 +221,42 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
         None
     };
     #[cfg(target_arch = "x86_64")]
+    if rtc::initialize() { serial_line("AUNIVRA: RTC_READY"); }
+    #[cfg(target_arch = "x86_64")]
     if heap::initialize(root_physical).is_err() {
         panic!("kernel heap initialization failed");
     }
     #[cfg(target_arch = "x86_64")]
-    virtio_net::initialize(root_physical, allocator);
-    #[cfg(target_arch = "x86_64")]
-    security::initialize();
+    virtio_net::initialize(root_physical, &mut *PAGE_ALLOCATOR.lock());
     #[cfg(target_arch = "x86_64")]
     serial_line("AUNIVRA: KERNEL_HEAP_READY");
     // The retained APIC page table is already counted in the kernel image.
     let active_tables = remove_identity_map(root_physical) - u64::from(apic.is_some()) * 4096;
-    let reclaimed = match allocator.reclaim_boot_memory() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let Some(nx) = kernel_protection::initialize(root_physical) else {
+            panic!("kernel page protection initialization failed");
+        };
+        if cfg!(feature = "verified-boot") && !nx {
+            serial_line("AUNIVRA: NX_REQUIRED");
+            halt();
+        }
+        security::initialize();
+        security_audit::record(security_audit::Event::Boot, 0, security::features());
+        serial_line(if nx { "AUNIVRA: KERNEL_PROTECTION_READY wp=1 nx=1" }
+            else { "AUNIVRA: KERNEL_PROTECTION_DEGRADED wp=1 nx=0" });
+    }
+    let reclaimed = match PAGE_ALLOCATOR.lock().reclaim_boot_memory() {
         Ok(bytes) => bytes,
         Err(_) => panic!("physical page reclamation failed"),
     };
-    let Some(page) = allocator.allocate_page(u64::MAX) else {
+    let Some(page) = PAGE_ALLOCATOR.lock().allocate_page(u64::MAX) else {
         panic!("physical page allocation exhausted");
     };
-    if allocator.free_page(page).is_err() {
+    if PAGE_ALLOCATOR.lock().free_page(page).is_err() {
         panic!("physical page release failed");
     }
-    if allocator.free_page(page) != Err(page_allocator::Error::InvalidPage) {
+    if PAGE_ALLOCATOR.lock().free_page(page) != Err(page_allocator::Error::InvalidPage) {
         panic!("physical page double-free was accepted");
     }
     serial_write("AUNIVRA: MEMORY_AFTER_TEARDOWN page_tables=0x");
@@ -209,14 +269,20 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     let storage_bytes = storage::owned_bytes();
     serial_write(" storage_dma=0x");
     serial_hex(storage_bytes);
+    #[cfg(target_arch = "x86_64")]
+    let network_bytes = virtio_net::owned_bytes();
+    #[cfg(not(target_arch = "x86_64"))]
+    let network_bytes = 0;
+    serial_write(" network_dma=0x");
+    serial_hex(network_bytes);
     serial_write(" owned_total=0x");
-    serial_hex(kernel_bytes + stack_bytes + active_tables + graphics_bytes + storage_bytes);
+    serial_hex(kernel_bytes + stack_bytes + active_tables + graphics_bytes + storage_bytes + network_bytes);
     serial_write(" allocator_live=0x");
-    serial_hex(allocator.allocated_bytes());
+    serial_hex(PAGE_ALLOCATOR.lock().allocated_bytes());
     serial_write(" reclaimed=0x");
     serial_hex(reclaimed);
     serial_write(" free=0x");
-    serial_hex(allocator.free_bytes());
+    serial_hex(PAGE_ALLOCATOR.lock().free_bytes());
     serial_write("\n");
     serial_line("AUNIVRA: IDENTITY_MAP_REMOVED");
     #[cfg(target_arch = "x86_64")]
@@ -225,6 +291,20 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
             panic!("physical allocation bitmap initialization failed");
         }
         serial_line("AUNIVRA: PAGE_BITMAP_READY");
+    }
+    #[cfg(all(target_arch = "x86_64", feature = "test-kernel-stack"))]
+    {
+        if cfg!(feature = "test-kernel-stack") {
+            let stack = heap::KernelStack::new().expect("test kernel stack allocation failed");
+            let bottom = stack.bottom();
+            serial_line("AUNIVRA: KERNEL_STACK_GUARD_TEST");
+            // SAFETY: the test deliberately pushes below the allocated stack into
+            // its unmapped guard. The double-fault IST handles the resulting fault.
+            unsafe {
+                core::arch::asm!("cli", "mov rsp, {bottom}", "push 0", "ud2",
+                    bottom = in(reg) bottom, options(noreturn));
+            }
+        }
     }
     if cfg!(feature = "test-double-fault") {
         // The first push faults below 0x1000, where the low mapping has been
@@ -312,6 +392,10 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
             graphics::print(format_args!("^C: process interrupted\n"));
         }
     }
+    if cfg!(all(target_arch = "x86_64", feature = "verified-boot")) {
+        serial_line("AUNIVRA: VERIFIED_SESSION_ENDED");
+        halt();
+    }
     let mut shell = shell::Shell::new();
     shell.start();
     #[cfg(feature = "test-input")]
@@ -357,33 +441,9 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
 }
 
 fn report_memory_map(info: &BootInfo) -> bool {
-    const MAX_REGIONS: u64 = 4096;
-    if info.memory_map_count == 0 || info.memory_map_count > MAX_REGIONS {
+    let identity_limit = if cfg!(target_arch = "x86_64") { 0x1_0000_0000 } else { 0x0040_0000 };
+    if !info.valid_map_bounds(identity_limit) {
         serial_line("AUNIVRA: MMAP_INVALID");
-        return false;
-    }
-    #[cfg(target_arch = "x86")]
-    {
-        const IDENTITY_LIMIT: u64 = 0x0040_0000;
-        let map_bytes = info
-            .memory_map_count
-            .saturating_mul(core::mem::size_of::<MemoryRegion>() as u64);
-        if info.memory_map_physical >= IDENTITY_LIMIT
-            || map_bytes > IDENTITY_LIMIT - info.memory_map_physical
-        {
-            serial_line("AUNIVRA: MMAP_ADDRESS_UNSUPPORTED");
-            return false;
-        }
-    }
-    let minimum_map_bytes = info
-        .memory_map_count
-        .checked_mul(core::mem::size_of::<MemoryRegion>() as u64);
-    if info.page_table_bytes == 0
-        || info.page_table_bytes & 0xfff != 0
-        || info.boot_info_bytes == 0
-        || minimum_map_bytes.is_none_or(|minimum| info.memory_map_bytes < minimum)
-    {
-        serial_line("AUNIVRA: MEMORY_ACCOUNTING_INVALID");
         return false;
     }
     let regions = info.memory_map_physical as *const MemoryRegion;
@@ -397,32 +457,20 @@ fn report_memory_map(info: &BootInfo) -> bool {
     let mut kernel_stack = 0u64;
     let mut boot_info = 0u64;
     let mut loader_reclaimable = 0u64;
-    let mut previous: Option<(u64, u32, u32)> = None;
+    let mut previous: Option<&MemoryRegion> = None;
     for index in 0..info.memory_map_count as usize {
         // SAFETY: loader supplies an identity-mapped array with this count.
         let region = unsafe { &*regions.add(index) };
-        let Some(region_end) = region.physical_base.checked_add(region.length) else {
-            serial_line("AUNIVRA: MMAP_INVALID_RANGE");
-            return false;
-        };
-        if region.length == 0 {
-            serial_line("AUNIVRA: MMAP_INVALID_RANGE");
+        if let Err(error) = region.validate_after(previous) {
+            serial_line(match error {
+                RegionError::Range => "AUNIVRA: MMAP_INVALID_RANGE",
+                RegionError::Overlap => "AUNIVRA: MMAP_OVERLAP",
+                RegionError::NotCoalesced => "AUNIVRA: MMAP_NOT_COALESCED",
+                RegionError::UnknownType => "AUNIVRA: MMAP_UNKNOWN_TYPE",
+            });
             return false;
         }
-        if let Some((previous_end, previous_kind, previous_attributes)) = previous {
-            if region.physical_base < previous_end {
-                serial_line("AUNIVRA: MMAP_OVERLAP");
-                return false;
-            }
-            if region.physical_base == previous_end
-                && region.kind == previous_kind
-                && region.attributes == previous_attributes
-            {
-                serial_line("AUNIVRA: MMAP_NOT_COALESCED");
-                return false;
-            }
-        }
-        previous = Some((region_end, region.kind, region.attributes));
+        previous = Some(region);
         let total = match region.kind {
             kind if kind == MemoryType::Usable as u32 => Some(&mut usable),
             kind if kind == MemoryType::Reserved as u32 => Some(&mut reserved),
@@ -449,13 +497,16 @@ fn report_memory_map(info: &BootInfo) -> bool {
             };
             *total = sum;
         }
-        serial_write("AUNIVRA: MMAP base=0x");
-        serial_hex(region.physical_base);
-        serial_write(" len=0x");
-        serial_hex(region.length);
-        serial_write(" type=0x");
-        serial_hex(region.kind as u64);
-        serial_write("\n");
+        #[cfg(feature = "diagnostic-addresses")]
+        {
+            serial_write("AUNIVRA: MMAP base=0x");
+            serial_hex(region.physical_base);
+            serial_write(" len=0x");
+            serial_hex(region.length);
+            serial_write(" type=0x");
+            serial_hex(region.kind as u64);
+            serial_write("\n");
+        }
     }
     serial_write("AUNIVRA: MMAP_TOTAL usable=0x");
     serial_hex(usable);
@@ -596,11 +647,16 @@ impl core::fmt::Write for SerialWriter {
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     serial_line("AUNIVRA: PANIC");
-    let _ = write!(SerialWriter, "{}", info.message());
-    if let Some(location) = info.location() {
-        let _ = write!(SerialWriter, " at {}:{}", location.file(), location.line());
+    #[cfg(feature = "diagnostic-addresses")]
+    {
+        let _ = write!(SerialWriter, "{}", info.message());
+        if let Some(location) = info.location() {
+            let _ = write!(SerialWriter, " at {}:{}", location.file(), location.line());
+        }
+        serial_write("\n");
     }
-    serial_write("\n");
+    #[cfg(not(feature = "diagnostic-addresses"))]
+    let _ = info;
     #[cfg(feature = "test-panic")]
     {
         // SAFETY: QEMU's isa-debug-exit device is installed by the run script.

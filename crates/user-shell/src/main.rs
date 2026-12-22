@@ -4,6 +4,7 @@
 const _: &str = include_str!("../linker.ld");
 
 use aunivra_boot_protocol::{INPUT_EVENT_KEY, INPUT_KEY_EXTENDED, INPUT_KEY_PRESSED, InputEvent};
+use aunivra_user_sdk as sdk;
 use core::{arch::asm, panic::PanicInfo, ptr};
 
 const LINE_CAPACITY: usize = 128;
@@ -101,13 +102,40 @@ fn execute(line: &[u8]) -> bool {
         syscall(COMMAND_CLEAR, 0, 0, 0, 0);
     } else if equals(command, b"run") {
         if argument.is_empty() {
-            write(b"usage: run <program>\n");
-        } else if let Some(path_length) = resolve_path(argument) {
-            let path = unsafe { &*ptr::addr_of!(PATH) };
-            if syscall(COMMAND_RUN, path.as_ptr() as u64, path_length as u64, 0, 0) == 0 {
-                write(b"[program exited]\n");
+            write(b"usage: run <program> [arguments...]\n");
+        } else if let Ok(arguments) = core::str::from_utf8(argument) {
+            let mut words = [""; 16];
+            let mut count = 0;
+            for word in arguments.split_ascii_whitespace() {
+                if count == words.len() {
+                    write(b"run: too many arguments\n");
+                    return false;
+                }
+                words[count] = word;
+                count += 1;
+            }
+            if count == 0 {
+                return false;
+            }
+            if let Some(path_length) = resolve_path(words[0].as_bytes()) {
+                let path = unsafe { &*ptr::addr_of!(PATH) };
+                let status = if count == 1 {
+                    syscall(COMMAND_RUN, path.as_ptr() as u64, path_length as u64, 0, 0)
+                } else {
+                    let child = sdk::spawn_with(&path[..path_length], &words[..count], &[]);
+                    if child == sdk::ERROR {
+                        sdk::ERROR
+                    } else {
+                        sdk::wait(child)
+                    }
+                };
+                if status == 0 {
+                    write(b"[program exited]\n");
+                } else {
+                    write(b"run: program failed or was interrupted\n");
+                }
             } else {
-                write(b"run: program failed or was interrupted\n");
+                write(b"run: invalid path\n");
             }
         } else {
             write(b"run: invalid path\n");

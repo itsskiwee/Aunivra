@@ -393,7 +393,21 @@ protected_entry:
     movl %eax, %cr4
     movl $0xc0000080, %ecx
     rdmsr
-    orl $0x900, %eax
+    orl $0x100, %eax             /* EFER.LME */
+    pushl %edx
+    /* NXE is optional even on a long-mode CPU. */
+    movl %eax, %esi
+    movl $0x80000001, %eax
+    cpuid
+    btl $20, %edx
+    movl %esi, %eax
+    jnc 184f
+    orl $0x800, %eax             /* EFER.NXE */
+184:
+    /* CPUID clobbers ECX and EDX. Restore the EFER index and high word. */
+    movl $0xc0000080, %ecx
+    popl %edx
+    movl $0xc0000080, %ecx       /* CPUID also overwrites ECX. */
     wrmsr
     movl %cr0, %eax
     orl $0x80000000, %eax

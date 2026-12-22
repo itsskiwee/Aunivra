@@ -1,5 +1,5 @@
 //! Ring-0 interrupt gates and flat segments (Intel SDM Vol. 3A, sections 3.4, 6.10).
-use core::arch::{asm, global_asm};
+use core::{arch::{asm, global_asm}, sync::atomic::{AtomicU32, Ordering}};
 
 use crate::emergency_stack;
 
@@ -20,14 +20,16 @@ const CODE_DESCRIPTOR: u64 = 0x00af_9b00_0000_ffff;
 #[cfg(target_arch = "x86")]
 const CODE_DESCRIPTOR: u64 = 0x00cf_9b00_0000_ffff;
 // LTR sets the busy bit in the current TSS descriptor.
+#[cfg_attr(target_arch = "x86_64", unsafe(link_section = ".ro_after_init"))]
 static mut GDT: [u64; 7] = [
     0,
     CODE_DESCRIPTOR,
     0x00cf_9300_0000_ffff,
     0,
     0,
-    0x00af_fa00_0000_ffff,
-    0x00cf_f200_0000_ffff,
+    // Set accessed bits up front so the CPU never writes the sealed GDT.
+    0x00af_fb00_0000_ffff,
+    0x00cf_f300_0000_ffff,
 ];
 #[cfg(target_arch = "x86_64")]
 const _: () = {
@@ -69,12 +71,14 @@ impl Gate {
     }
 }
 
+#[cfg_attr(target_arch = "x86_64", unsafe(link_section = ".ro_after_init"))]
 static mut IDT: [Gate; 256] = [Gate::new(0); 256];
 
 unsafe extern "C" {
     static exception_entries: [usize; 32];
     fn unexpected_interrupt();
     fn unexpected_irq_23();
+    fn nmi_interrupt();
     fn pic_irq7_interrupt();
     fn pic_irq15_interrupt();
     fn spurious_interrupt();
@@ -99,6 +103,7 @@ pub fn install() {
         let table = &raw mut IDT;
         for (vector, gate) in (*table).iter_mut().enumerate() {
             let entry = match vector {
+                2 => nmi_interrupt as *const () as usize,
                 0..=31 => exception_entries[vector],
                 IRQ12_VECTOR => mouse_interrupt as *const () as usize,
                 IRQ1_VECTOR => keyboard_interrupt as *const () as usize,
@@ -121,6 +126,7 @@ pub fn install() {
         #[cfg(target_arch = "x86_64")]
         {
             double_fault.flags |= 1; // IST1
+            (*table)[2].flags |= 2; // IST2
         }
         #[cfg(target_arch = "x86")]
         {
@@ -140,6 +146,23 @@ pub fn install() {
     }
 }
 
+// An NMI can interrupt any critical section. Keep its handler free of locks,
+// allocation, and serial output. Drain the count from the ordinary timer IRQ.
+static PENDING_NMIS: AtomicU32 = AtomicU32::new(0);
+
+#[unsafe(no_mangle)]
+extern "C" fn nmi_irq() {
+    PENDING_NMIS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn report_nmis() {
+    let count = PENDING_NMIS.swap(0, Ordering::Relaxed);
+    if count != 0 {
+        let _ = core::fmt::Write::write_fmt(&mut crate::SerialWriter,
+            format_args!("AUNIVRA: NMI_HANDLED count={}\n", count));
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn kernel_exception(frame: *const usize) -> ! {
     // The stubs place the vector and a uniform error-code slot above the
@@ -147,13 +170,13 @@ extern "C" fn kernel_exception(frame: *const usize) -> ! {
     // code on its stack, with the old EIP stored in the outgoing TSS.
     let vector = unsafe { frame.read() };
     let error = unsafe { frame.add(1).read() };
-    #[cfg(target_arch = "x86")]
+    #[cfg(all(feature = "diagnostic-addresses", target_arch = "x86"))]
     let ip = if vector == 8 {
         emergency_stack::saved_instruction_pointer()
     } else {
         unsafe { frame.add(2).read() }
     };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(feature = "diagnostic-addresses", target_arch = "x86_64"))]
     let ip = unsafe { frame.add(2).read() };
 
     super::serial_write(if vector >= 32 && vector != 256 {
@@ -164,9 +187,12 @@ extern "C" fn kernel_exception(frame: *const usize) -> ! {
     super::serial_hex(vector as u64);
     super::serial_write(" error=0x");
     super::serial_hex(error as u64);
-    super::serial_write(" ip=0x");
-    super::serial_hex(ip as u64);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(feature = "diagnostic-addresses")]
+    {
+        super::serial_write(" ip=0x");
+        super::serial_hex(ip as u64);
+    }
+    #[cfg(all(feature = "diagnostic-addresses", target_arch = "x86_64"))]
     if vector == 14 {
         let address: u64;
         unsafe {
@@ -176,7 +202,42 @@ extern "C" fn kernel_exception(frame: *const usize) -> ! {
         super::serial_hex(address);
     }
     super::serial_write("\n");
+    #[cfg(target_arch = "x86_64")]
+    if vector == 18 {
+        report_machine_check();
+    }
     super::halt()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn report_machine_check() {
+    use core::arch::x86_64::__cpuid;
+    if __cpuid(1).edx & (1 << 14) == 0 {
+        crate::serial_line("AUNIVRA: MACHINE_CHECK_MCA_UNAVAILABLE");
+        return;
+    }
+    fn msr(register: u32) -> u64 {
+        let (low, high): (u32, u32);
+        unsafe { asm!("rdmsr", in("ecx") register, out("eax") low, out("edx") high, options(nostack)); }
+        u64::from(high) << 32 | u64::from(low)
+    }
+    let cap = msr(0x179);
+    let _ = core::fmt::Write::write_fmt(&mut crate::SerialWriter,
+        format_args!("AUNIVRA: MACHINE_CHECK cap={:016x} status={:016x}\n", cap, msr(0x17a)));
+    for bank in 0..(cap as u8).min(32) {
+        let status = msr(0x401 + 4 * u32::from(bank));
+        if status & (1 << 63) != 0 {
+            let _ = core::fmt::Write::write_fmt(&mut crate::SerialWriter,
+                format_args!("AUNIVRA: MACHINE_CHECK_BANK bank={} status={:016x}\n", bank, status));
+            #[cfg(feature = "diagnostic-addresses")]
+            {
+                let address = if status & (1 << 58) != 0 { msr(0x402 + 4 * u32::from(bank)) } else { 0 };
+                let misc = if status & (1 << 59) != 0 { msr(0x403 + 4 * u32::from(bank)) } else { 0 };
+                let _ = core::fmt::Write::write_fmt(&mut crate::SerialWriter,
+                    format_args!("AUNIVRA: MACHINE_CHECK_DETAILS address={:016x} misc={:016x}\n", address, misc));
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -230,8 +291,11 @@ global_asm!(
     "mov ss, dx",
     "ret",
     "exception_common:",
+    "cmp qword ptr [rsp], 18",
+    "je 3f",
     "test byte ptr [rsp + 24], 3",
     "jnz process_exception_trap",
+    "3:",
     "mov rdi, rsp",
     "cld",
     "pushfq",
@@ -272,6 +336,7 @@ global_asm!(
     "iretq",
     ".endm",
     "irq_entry keyboard_interrupt, keyboard_irq",
+    "irq_entry nmi_interrupt, nmi_irq",
     "irq_entry mouse_interrupt, mouse_irq",
     "irq_entry pic_irq7_interrupt, pic_irq7",
     "irq_entry pic_irq15_interrupt, pic_irq15",
@@ -329,6 +394,7 @@ global_asm!(
     "iretd",
     ".endm",
     "irq_entry keyboard_interrupt, keyboard_irq",
+    "irq_entry nmi_interrupt, nmi_irq",
     "irq_entry mouse_interrupt, mouse_irq",
     "irq_entry pic_irq7_interrupt, pic_irq7",
     "irq_entry pic_irq15_interrupt, pic_irq15",

@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+default = ["nvme", "virtio-blk", "virtio-net"]
+nvme = []
+virtio-blk = []
+virtio-net = []
 test-panic = []
 test-exception = []
 test-exception-error = []
@@ -13,7 +17,13 @@ test-unexpected-irq = []
 test-input = []
 test-graphics = []
 test-allocator = []
+test-machine-check = []
+test-net-loss = []
+test-kernel-stack = []
+diagnostic-addresses = []
+verified-boot = ["dep:sha2"]
 
 [dependencies]
 aunivra-x86-io = { path = "../x86-io" }
 aunivra-boot-protocol = { path = "../boot-protocol" }
+sha2 = { version = "=0.10.9", default-features = false, optional = true }

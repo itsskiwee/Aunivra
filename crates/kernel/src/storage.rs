@@ -76,6 +76,7 @@ pub fn initialize(
             }
             crate::serial_line("AUNIVRA: STORAGE_AHCI_INIT_FAILED");
         }
+        #[cfg(feature = "nvme")]
         if let Some(device) =
             crate::pci::devices().find(|d| d.class == 1 && d.subclass == 8 && d.interface == 2)
         {
@@ -88,6 +89,7 @@ pub fn initialize(
             }
             crate::serial_line("AUNIVRA: STORAGE_NVME_INIT_FAILED");
         }
+        #[cfg(feature = "virtio-blk")]
         if let Some(device) = crate::pci::devices().find(|d| d.vendor == 0x1af4 && d.device == 0x1001) {
             if let Some(controller) =
                 crate::virtio_blk::Controller::initialize(root_physical, allocator, device.address)
@@ -132,11 +134,11 @@ pub fn read_sector(lba: u64, output: &mut [u8; SECTOR]) -> Result<(), ()> {
 }
 
 fn read_sector_uncached(lba: u64, output: &mut [u8; SECTOR]) -> Result<(), ()> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk"))]
     if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(VIRTIO_BLK)).as_mut() } {
         return controller.transfer(lba, 2, output);
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "nvme"))]
     if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(NVME)).as_mut() } {
         return controller.transfer(lba, 2, output);
     }
@@ -161,10 +163,12 @@ pub(crate) fn write_sector(lba: u64, input: &[u8; SECTOR]) -> Result<(), ()> {
 
 #[cfg(target_arch = "x86_64")]
 fn write_sector_uncached(lba: u64, input: &[u8; SECTOR]) -> Result<(), ()> {
+    #[cfg(feature = "virtio-blk")]
     if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(VIRTIO_BLK)).as_mut() } {
         let mut buffer = *input;
         return controller.transfer(lba, 1, &mut buffer);
     }
+    #[cfg(feature = "nvme")]
     if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(NVME)).as_mut() } {
         let mut buffer = *input;
         return controller.transfer(lba, 1, &mut buffer);
@@ -205,9 +209,11 @@ pub(crate) fn flush() -> Result<(), ()> {
     for entry in &mut cache.entries {
         entry.valid = false;
     }
+    #[cfg(feature = "virtio-blk")]
     if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(VIRTIO_BLK)).as_mut() } {
         return controller.transfer(0, 0, &mut [0; SECTOR]);
     }
+    #[cfg(feature = "nvme")]
     if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(NVME)).as_mut() } {
         return controller.transfer(0, 0, &mut [0; SECTOR]);
     }
@@ -228,11 +234,11 @@ pub(crate) fn flush() -> Result<(), ()> {
 }
 
 pub fn owned_bytes() -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "virtio-blk"))]
     if let Some(controller) = unsafe { (*core::ptr::addr_of!(VIRTIO_BLK)).as_ref() } {
         return controller.owned_bytes();
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "nvme"))]
     if unsafe { (*core::ptr::addr_of!(NVME)).is_some() } {
         return 5 * 4096;
     }
@@ -327,9 +333,9 @@ const DMA_ADDRESS_LIMIT: u64 = 1 << 32;
 
 #[cfg(target_arch = "x86_64")]
 static mut AHCI: Option<Ahci> = None;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "nvme"))]
 static mut NVME: Option<crate::nvme::Controller> = None;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", feature = "virtio-blk"))]
 static mut VIRTIO_BLK: Option<crate::virtio_blk::Controller> = None;
 
 #[cfg(target_arch = "x86_64")]

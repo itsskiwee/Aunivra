@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 aunivra-boot-protocol = { path = "../boot-protocol" }
+aunivra-user-sdk = { path = "../user-sdk" }
 
 [[bin]]
 name = "aunivra-user-shell"

@@ -11,9 +11,11 @@ PHDRS
 
 SECTIONS
 {
-    .text KERNEL_BASE : AT(KERNEL_PHYSICAL_BASE) { *(.text .text.*) } :text
-    .rodata ALIGN(4096) : AT(KERNEL_PHYSICAL_BASE + (ADDR(.rodata) - KERNEL_BASE)) { *(.rodata .rodata.*) } :rodata
-    .data ALIGN(4096) : AT(KERNEL_PHYSICAL_BASE + (ADDR(.data) - KERNEL_BASE)) { *(.data .data.*) } :data
+    .text KERNEL_BASE : AT(KERNEL_PHYSICAL_BASE) { __text_start = .; *(.text .text.*) } :text
+    .rodata ALIGN(4096) : AT(KERNEL_PHYSICAL_BASE + (ADDR(.rodata) - KERNEL_BASE)) { __rodata_start = .; *(.rodata .rodata.*) } :rodata
+    .ro_after_init ALIGN(4096) : AT(KERNEL_PHYSICAL_BASE + (ADDR(.ro_after_init) - KERNEL_BASE)) { __ro_after_init_start = .; *(.ro_after_init) } :data
+    .data ALIGN(4096) : AT(KERNEL_PHYSICAL_BASE + (ADDR(.data) - KERNEL_BASE)) { __data_start = .; *(.data .data.*) *(.got .got.*) } :data
     .bss ALIGN(4096) : AT(KERNEL_PHYSICAL_BASE + (ADDR(.bss) - KERNEL_BASE)) { *(COMMON) *(.bss .bss.*) } :data
+    __kernel_end = ALIGN(4096);
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr) }
 }

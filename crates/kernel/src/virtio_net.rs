@@ -3,7 +3,7 @@ use crate::{firmware_mapping::Window, page_allocator::PageAllocator, pci, sync::
 use core::{
     arch::asm,
     ptr::{read_volatile, write_volatile},
-    sync::atomic::{fence, Ordering},
+    sync::atomic::{Ordering, fence},
 };
 
 const DMA_LIMIT: u64 = 1 << 32;
@@ -52,31 +52,50 @@ struct Queue {
 
 impl Queue {
     fn allocate(allocator: &mut PageAllocator, size: u16) -> Option<Self> {
-        if size < 4 || size > 256 || !size.is_power_of_two() { return None; }
+        if size < 4 || size > 256 || !size.is_power_of_two() {
+            return None;
+        }
         let used_offset = (16 * usize::from(size) + 6 + 2 * usize::from(size) + 4095) & !4095;
         let pages = (used_offset + 6 + 8 * usize::from(size)).div_ceil(4096);
         let mut ring = 0;
         for i in 0..pages {
             let page = allocator.allocate_page(DMA_LIMIT);
             if page.is_none() || i != 0 && page != Some(ring + i as u64 * 4096) {
-                if let Some(page) = page { let _ = allocator.free_page(page); }
-                for j in 0..i { let _ = allocator.free_page(ring + j as u64 * 4096); }
+                if let Some(page) = page {
+                    let _ = allocator.free_page(page);
+                }
+                for j in 0..i {
+                    let _ = allocator.free_page(ring + j as u64 * 4096);
+                }
                 return None;
             }
-            if i == 0 { ring = page?; }
+            if i == 0 {
+                ring = page?;
+            }
         }
-        Some(Self { ring, pages, size, used_offset, available: 0, used: 0 })
+        Some(Self {
+            ring,
+            pages,
+            size,
+            used_offset,
+            available: 0,
+            used: 0,
+        })
     }
 
     fn free(&self, allocator: &mut PageAllocator) {
-        for i in 0..self.pages { let _ = allocator.free_page(self.ring + i as u64 * 4096); }
+        for i in 0..self.pages {
+            let _ = allocator.free_page(self.ring + i as u64 * 4096);
+        }
     }
 
     fn map(&self, window: &mut Window, slot: usize) -> Option<*mut u8> {
         let mut first = core::ptr::null_mut();
         for i in 0..self.pages {
             let page = window.map_ram_page(slot + i, self.ring + i as u64 * 4096)?;
-            if i == 0 { first = page; }
+            if i == 0 {
+                first = page;
+            }
         }
         Some(first)
     }
@@ -89,7 +108,12 @@ impl Queue {
             write_volatile(ring.add(14).cast::<u16>(), 0);
             let avail = ring.add(16 * usize::from(self.size));
             write_volatile(avail.cast::<u16>(), 1);
-            write_volatile(avail.add(4 + 2 * usize::from(self.available % self.size)).cast::<u16>(), 0);
+            write_volatile(
+                avail
+                    .add(4 + 2 * usize::from(self.available % self.size))
+                    .cast::<u16>(),
+                0,
+            );
             fence(Ordering::SeqCst);
             self.available = self.available.wrapping_add(1);
             write_volatile(avail.add(2).cast::<u16>(), self.available);
@@ -99,7 +123,9 @@ impl Queue {
     fn completion(&mut self, ring: *mut u8) -> Option<u32> {
         let used = unsafe { ring.add(self.used_offset) };
         let next = self.used.wrapping_add(1);
-        if unsafe { read_volatile(used.add(2).cast::<u16>()) } != next { return None; }
+        if unsafe { read_volatile(used.add(2).cast::<u16>()) } != next {
+            return None;
+        }
         fence(Ordering::SeqCst);
         let entry = unsafe { used.add(4 + 8 * usize::from(self.used % self.size)) };
         let id = unsafe { read_volatile(entry.cast::<u32>()) };
@@ -139,35 +165,64 @@ impl Device {
     fn initialize(root: u64, allocator: &mut PageAllocator, address: pci::Address) -> Option<Self> {
         let bar = pci::read(address, 0x10);
         let port = bar & !3;
-        if bar & 1 == 0 || port == 0 || port > 0xffe0 { return None; }
+        if bar & 1 == 0 || port == 0 || port > 0xffe0 {
+            return None;
+        }
         let port = port as u16;
         pci::command(address, pci::read(address, 4) as u16 | 5);
         unsafe {
             out8(port + 18, 0);
-            if in8(port + 18) != 0 { return None; }
+            if in8(port + 18) != 0 {
+                return None;
+            }
             out8(port + 18, 1);
             out8(port + 18, 3);
         }
-        if unsafe { in32(port) } & (1 << 5) == 0 { return None; }
+        if unsafe { in32(port) } & (1 << 5) == 0 {
+            return None;
+        }
         let mut mac = [0; 6];
         unsafe {
             out32(port + 4, 1 << 5);
-            for (i, byte) in mac.iter_mut().enumerate() { *byte = in8(port + 20 + i as u16); }
+            for (i, byte) in mac.iter_mut().enumerate() {
+                *byte = in8(port + 20 + i as u16);
+            }
             out16(port + 14, 0);
         }
-        if mac[0] & 1 != 0 || mac == [0; 6] { return None; }
+        if mac[0] & 1 != 0 || mac == [0; 6] {
+            return None;
+        }
         let rx_size = unsafe { in16(port + 12) };
-        unsafe { out16(port + 14, 1); }
+        unsafe {
+            out16(port + 14, 1);
+        }
         let tx_size = unsafe { in16(port + 12) };
         let rx = Queue::allocate(allocator, rx_size)?;
-        let Some(tx) = Queue::allocate(allocator, tx_size) else { rx.free(allocator); return None; };
+        let Some(tx) = Queue::allocate(allocator, tx_size) else {
+            rx.free(allocator);
+            return None;
+        };
         let Some(rx_data) = allocator.allocate_page(DMA_LIMIT) else {
-            rx.free(allocator); tx.free(allocator); return None;
+            rx.free(allocator);
+            tx.free(allocator);
+            return None;
         };
         let Some(tx_data) = allocator.allocate_page(DMA_LIMIT) else {
-            rx.free(allocator); tx.free(allocator); let _ = allocator.free_page(rx_data); return None;
+            rx.free(allocator);
+            tx.free(allocator);
+            let _ = allocator.free_page(rx_data);
+            return None;
         };
-        let mut dev = Self { root, port, mac, rx, tx, rx_data, tx_data, online: true };
+        let mut dev = Self {
+            root,
+            port,
+            mac,
+            rx,
+            tx,
+            rx_data,
+            tx_data,
+            online: true,
+        };
         let initialized = (|| {
             let mut window = Window::install(root)?;
             let rx = dev.rx.map(&mut window, RX_SLOT)?;
@@ -186,14 +241,21 @@ impl Device {
             }
             dev.rx.post(rx, rx_data, BUFFER as u32, true);
             fence(Ordering::SeqCst);
-            unsafe { out8(port + 18, 7); out16(port + 16, 0); }
+            unsafe {
+                out8(port + 18, 7);
+                out16(port + 16, 0);
+            }
             Some(())
         })();
         if initialized.is_none() {
-            unsafe { out8(port + 18, 0); }
+            unsafe {
+                out8(port + 18, 0);
+            }
             if unsafe { in8(port + 18) } == 0 {
-                dev.rx.free(allocator); dev.tx.free(allocator);
-                let _ = allocator.free_page(rx_data); let _ = allocator.free_page(tx_data);
+                dev.rx.free(allocator);
+                dev.tx.free(allocator);
+                let _ = allocator.free_page(rx_data);
+                let _ = allocator.free_page(tx_data);
             }
             return None;
         }
@@ -201,12 +263,15 @@ impl Device {
     }
 
     fn receive(&mut self, frame: &mut [u8; MAX_FRAME]) -> Option<usize> {
-        if !self.online { return None; }
+        if !self.online {
+            return None;
+        }
         let mut window = Window::install(self.root)?;
         let ring = self.rx.map(&mut window, RX_SLOT)?;
         let data = window.map_ram_page(RX_DATA, self.rx_data)?;
         let length = self.rx.completion(ring)?;
-        let result = if length >= HEADER as u32 && length <= (HEADER + MAX_FRAME) as u32
+        let result = if length >= HEADER as u32
+            && length <= (HEADER + MAX_FRAME) as u32
             && unsafe { read_volatile(data) == 0 && read_volatile(data.add(1)) == 0 }
         {
             let count = length as usize - HEADER;
@@ -214,25 +279,38 @@ impl Device {
                 *byte = unsafe { read_volatile(data.add(HEADER + i)) };
             }
             Some(count)
-        } else { None };
+        } else {
+            None
+        };
         self.rx.post(ring, self.rx_data, BUFFER as u32, true);
-        unsafe { out16(self.port + 16, 0); }
+        unsafe {
+            out16(self.port + 16, 0);
+        }
         result
     }
 
     fn transmit(&mut self, frame: &[u8]) -> Option<()> {
-        if !self.online || frame.len() > MAX_FRAME || frame.len() < 14 { return None; }
+        if !self.online || frame.len() > MAX_FRAME || frame.len() < 14 {
+            return None;
+        }
         let mut window = Window::install(self.root)?;
         let ring = self.tx.map(&mut window, TX_SLOT)?;
         let data = window.map_ram_page(TX_DATA, self.tx_data)?;
         unsafe {
             core::ptr::write_bytes(data, 0, HEADER);
-            for (i, &byte) in frame.iter().enumerate() { write_volatile(data.add(HEADER + i), byte); }
+            for (i, &byte) in frame.iter().enumerate() {
+                write_volatile(data.add(HEADER + i), byte);
+            }
         }
-        self.tx.post(ring, self.tx_data, (HEADER + frame.len()) as u32, false);
-        unsafe { out16(self.port + 16, 1); }
+        self.tx
+            .post(ring, self.tx_data, (HEADER + frame.len()) as u32, false);
+        unsafe {
+            out16(self.port + 16, 1);
+        }
         for _ in 0..POLLS {
-            if self.tx.completion(ring).is_some() { return Some(()); }
+            if self.tx.completion(ring).is_some() {
+                return Some(());
+            }
             core::hint::spin_loop();
         }
         self.online = false;
@@ -240,8 +318,18 @@ impl Device {
     }
 }
 
-pub fn mac() -> Option<[u8; 6]> { DEVICE.lock().as_ref().map(|d| d.mac) }
+pub fn mac() -> Option<[u8; 6]> {
+    DEVICE.lock().as_ref().map(|d| d.mac)
+}
+pub fn owned_bytes() -> u64 {
+    DEVICE
+        .lock()
+        .as_ref()
+        .map_or(0, |d| (d.rx.pages + d.tx.pages + 2) as u64 * 4096)
+}
 pub fn receive(frame: &mut [u8; MAX_FRAME]) -> Option<usize> {
     DEVICE.lock().as_mut()?.receive(frame)
 }
-pub fn transmit(frame: &[u8]) -> Option<()> { DEVICE.lock().as_mut()?.transmit(frame) }
+pub fn transmit(frame: &[u8]) -> Option<()> {
+    DEVICE.lock().as_mut()?.transmit(frame)
+}

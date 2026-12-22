@@ -14,6 +14,10 @@ const PIT_CHANNEL0_RATE_GENERATOR: u8 = 0x36;
 static mut TICKS: u64 = 0;
 
 pub fn ticks() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(ns) = crate::hpet::now_ns() {
+        return ns / (1_000_000_000 / TICKS_PER_SECOND);
+    }
     // SAFETY: callers run on the boot CPU; disabling interrupts excludes the
     // timer handler while it updates the counter. Restore the caller's IF
     // state so this remains safe inside handlers and during setup.
@@ -35,6 +39,17 @@ pub fn ticks() -> u64 {
     }
 }
 
+/// Nanoseconds on a monotonic clock. Falls back to the periodic PIT clock.
+#[cfg(target_arch = "x86_64")]
+pub fn monotonic_ns() -> u64 {
+    crate::hpet::now_ns().unwrap_or_else(|| ticks().saturating_mul(1_000_000_000 / TICKS_PER_SECOND))
+}
+
+#[cfg(target_arch = "x86_64")]
+pub fn resolution_ns() -> u64 {
+    crate::hpet::resolution_ns().unwrap_or(1_000_000_000 / TICKS_PER_SECOND)
+}
+
 pub fn initialize() {
     // SAFETY: kernel owns the PIT and PIC; IF is clear during initialization.
     unsafe {
@@ -51,5 +66,8 @@ pub(crate) extern "C" fn timer_irq() {
     unsafe {
         TICKS = TICKS.wrapping_add(1);
     }
+    #[cfg(target_arch = "x86_64")]
+    crate::hpet::sample();
+    crate::idt::report_nmis();
     super::interrupt_controller::eoi(0);
 }

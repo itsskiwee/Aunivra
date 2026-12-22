@@ -1,4 +1,5 @@
 /target/
+/tests/security-harness/target/
 /build/
 *.img
 *.iso

@@ -2,6 +2,7 @@
 use core::{
     arch::asm,
     cell::UnsafeCell,
+    marker::PhantomData,
     ops::{Deref, DerefMut},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -23,10 +24,13 @@ impl<T> SpinLock<T> {
     }
 
     pub fn lock(&self) -> Guard<'_, T> {
-        let flags: u64;
+        let flags: usize;
         // Save IF before taking the lock so an interrupt on this CPU cannot
         // deadlock on a lock held by the interrupted code.
+        #[cfg(target_arch = "x86_64")]
         unsafe { asm!("pushfq", "pop {}", "cli", out(reg) flags) };
+        #[cfg(target_arch = "x86")]
+        unsafe { asm!("pushfd", "pop {}", "cli", out(reg) flags) };
         while self
             .held
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -37,6 +41,7 @@ impl<T> SpinLock<T> {
         Guard {
             lock: self,
             interrupts: flags & (1 << 9) != 0,
+            cpu_local: PhantomData,
         }
     }
 }
@@ -44,6 +49,8 @@ impl<T> SpinLock<T> {
 pub struct Guard<'a, T> {
     lock: &'a SpinLock<T>,
     interrupts: bool,
+    // Interrupt state belongs to the CPU that acquired the guard.
+    cpu_local: PhantomData<*mut ()>,
 }
 
 impl<T> Deref for Guard<'_, T> {

@@ -206,6 +206,8 @@ def main():
     parser.add_argument("--omit-user", action="store_true")
     parser.add_argument("--data-volume", action="store_true",
                         help="append a formatted Aunivra persistent data partition")
+    parser.add_argument("--uefi-only", action="store_true",
+                        help="remove legacy boot code and the active flag for verified UEFI images")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -254,6 +256,9 @@ def main():
     partition_entry[5:8] = b"\xfe\xff\xff"
     struct.pack_into("<II", partition_entry, 8, BIOS_PARTITION_LBA, FAT_PARTITION_SECTORS)
     image[446:462] = partition_entry
+    if args.uefi_only:
+        image[:446] = bytes(446)
+        image[446] = 0
     if args.data_volume:
         data_entry = bytearray(16)
         data_entry[1:4] = b"\xfe\xff\xff"

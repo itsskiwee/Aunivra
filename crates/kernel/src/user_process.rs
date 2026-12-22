@@ -29,7 +29,7 @@ pub(crate) fn parse_elf(image: &[u8]) -> Option<(u64, [ElfSegment; MAX_SEGMENTS]
         return None;
     }
     let count = read_u16(image, 56)? as usize;
-    if count == 0 || count > 64 || phoff.checked_add(count.checked_mul(56)?)? > image.len() {
+    if phoff < 64 || count == 0 || count > 64 || phoff.checked_add(count.checked_mul(56)?)? > image.len() {
         return None;
     }
     let mut segments = [ElfSegment {
@@ -43,7 +43,12 @@ pub(crate) fn parse_elf(image: &[u8]) -> Option<(u64, [ElfSegment; MAX_SEGMENTS]
     let mut entry_ok = false;
     for index in 0..count {
         let at = phoff + index * 56;
-        if read_u32(image, at)? != 1 {
+        let kind = read_u32(image, at)?;
+        // This loader supports static executables without interpreters or TLS.
+        if matches!(kind, 2 | 3 | 7) || kind == 0x6474_e551 && read_u32(image, at + 4)? & PF_X != 0 {
+            return None;
+        }
+        if kind != 1 {
             continue;
         }
         if found == MAX_SEGMENTS {

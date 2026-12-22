@@ -42,15 +42,19 @@ struct Bitmap {
     hint: usize,
 }
 
+// SAFETY: the bitmap storage is permanent kernel memory and is accessed only
+// through the exclusive page-allocator lock.
+#[cfg(target_arch = "x86_64")]
+unsafe impl Send for Bitmap {}
+
 /// Replace the bootstrap extent lists with a page bitmap once the kernel heap
 /// is available and all boot-only memory has been reclaimed. The bitmap is
 /// permanently owned by the physical allocator.
 #[cfg(target_arch = "x86_64")]
 pub fn enable_bitmap() -> Result<(), Error> {
     use core::{alloc::Layout, ptr};
-    let allocator = ptr::addr_of_mut!(crate::PAGE_ALLOCATOR);
-    let pages = unsafe {
-        let a = &*allocator;
+    let pages = {
+        let a = crate::PAGE_ALLOCATOR.lock();
         if a.bitmap.is_some() || a.reclaimable_count != 0 {
             return Err(Error::InvalidPage);
         }
@@ -74,7 +78,7 @@ pub fn enable_bitmap() -> Result<(), Error> {
     }
     unsafe {
         ptr::write_bytes(storage, 0xff, words);
-        let a = &mut *allocator;
+        let mut a = crate::PAGE_ALLOCATOR.lock();
         let mut bitmap = Bitmap {
             words: storage,
             pages,
@@ -225,6 +229,41 @@ impl PageAllocator {
         if next == self.free[0].end {
             self.remove_free(0);
         }
+        Some(address)
+    }
+
+    /// Allocate a physically contiguous, 2 MiB aligned x86-64 large page.
+    /// Every constituent page remains individually owned and releasable.
+    #[cfg(target_arch = "x86_64")]
+    pub fn allocate_large_page(&mut self) -> Option<u64> {
+        const LARGE: u64 = 1 << 21;
+        const PAGES: usize = (LARGE / PAGE_SIZE) as usize;
+        let bitmap = self.bitmap.as_ref()?;
+        if bitmap.free < PAGES {
+            return None;
+        }
+        let mut found = None;
+        for range in &self.managed[..self.managed_count] {
+            let mut address = range.start.checked_add(LARGE - 1)? & !(LARGE - 1);
+            while address.checked_add(LARGE)? <= range.end {
+                let index = self.bitmap_index(address)?;
+                if (index..index + PAGES).all(|i| !bitmap.allocated(i)) {
+                    found = Some((address, index));
+                    break;
+                }
+                address += LARGE;
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (address, index) = found?;
+        let bitmap = self.bitmap.as_mut()?;
+        for i in index..index + PAGES {
+            bitmap.mark(i, true);
+        }
+        bitmap.free -= PAGES;
+        bitmap.hint = (index + PAGES) % bitmap.pages;
         Some(address)
     }
 

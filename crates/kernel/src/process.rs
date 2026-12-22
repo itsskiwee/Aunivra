@@ -13,7 +13,6 @@ use alloc::{
 };
 use core::{
     arch::asm,
-    ptr,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -22,6 +21,15 @@ const AGING_TICKS: u64 = 16;
 const ERROR: u64 = u64::MAX;
 const MESSAGE_BYTES: usize = 64;
 const MESSAGE_LIMIT: usize = 32;
+// Hard ceilings also apply to root. Per-process limits may be lowered below them.
+const MAX_PROCESSES: usize = 256;
+const MAX_THREADS: usize = 2048;
+const HARD_LIMITS: [u64; 3] = [1 << 30, 1024, 128];
+const CAP_IDENTITY: u64 = 1;
+const CAP_NETWORK: u64 = 2;
+const CAP_AUDIT: u64 = 4;
+const CAP_RESOURCES: u64 = 8;
+const ROOT_CAPS: u64 = CAP_IDENTITY | CAP_NETWORK | CAP_AUDIT | CAP_RESOURCES;
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -32,6 +40,11 @@ fn id(source: &AtomicU64) -> Option<u64> {
     source
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
         .ok()
+}
+
+fn denied(pid: u64, syscall: u64) -> u64 {
+    crate::security_audit::record(crate::security_audit::Event::PermissionDenied, pid, syscall);
+    ERROR
 }
 
 fn try_box<T>(value: T) -> Result<Box<T>, T> {
@@ -76,6 +89,9 @@ struct Process {
     id: u64,
     parent: u64,
     uid: u64,
+    gid: u64,
+    capabilities: u64,
+    syscall_filter: [u64; 2],
     space: Option<AddressSpace>,
     status: Option<u64>,
     completed: Vec<(u64, u64)>,
@@ -85,6 +101,11 @@ struct Process {
     next_stack: usize,
     free_stacks: Vec<usize>,
     descriptors: [Option<Descriptor>; MAX_DESCRIPTORS],
+    limits: [u64; 3], // virtual bytes, live threads, unreaped children
+    cpu_ns: u64,
+    dispatches: u64,
+    ready_wait_ns: u64,
+    max_ready_wait_ns: u64,
 }
 
 enum SyncKind {
@@ -109,6 +130,7 @@ struct Thread {
     state: State,
     priority: u8,
     ready_since: u64,
+    ready_since_ns: u64,
     slice: u64,
     remaining: u64,
     wait_order: u64,
@@ -163,9 +185,51 @@ impl Scheduler {
     fn thread(&self, id: u64) -> Option<usize> {
         self.threads.iter().position(|t| t.id == id)
     }
+
+    fn resource_usage(&self, pid: u64) -> Option<[u64; 3]> {
+        let p = self.process(pid)?;
+        Some([
+            self.processes[p].space.as_ref()?.reserved_bytes() as u64,
+            self.threads.iter().filter(|t| t.process == pid).count() as u64,
+            self.processes.iter().filter(|child| child.parent == pid).count() as u64,
+        ])
+    }
+
+    fn can_create_child(&self, pid: u64) -> bool {
+        let Some(p) = self.process(pid) else { return false; };
+        self.resource_usage(pid).is_some_and(|u| u[2] < self.processes[p].limits[2])
+    }
+
+    /// Query or change a process's limits. Non-root processes may only lower
+    /// their limits, and no process may set a limit below current usage.
+    fn resource_limit(&mut self, pid: u64, kind: u64, value: u64, operation: u64) -> u64 {
+        let Some(p) = self.process(pid) else { return ERROR; };
+        let Ok(kind) = usize::try_from(kind) else { return ERROR; };
+        if kind >= 3 { return ERROR; }
+        match operation {
+            0 => self.processes[p].limits[kind],
+            1 if value <= HARD_LIMITS[kind]
+                && (self.processes[p].capabilities & CAP_RESOURCES != 0 || value <= self.processes[p].limits[kind])
+                && self.resource_usage(pid).is_some_and(|u| value >= u[kind]) => {
+                self.processes[p].limits[kind] = value;
+                0
+            }
+            _ => ERROR,
+        }
+    }
+
+    fn process_statistics(&self, pid: u64) -> Option<[u64; 9]> {
+        let p = self.process(pid)?;
+        let process = &self.processes[p];
+        let usage = self.resource_usage(pid)?;
+        Some([pid, usage[0], process.space.as_ref()?.owned_bytes() as u64,
+            process.cpu_ns, process.dispatches, process.ready_wait_ns,
+            process.max_ready_wait_ns, usage[1], usage[2]])
+    }
     fn ready(&mut self, index: usize) {
         self.threads[index].state = State::Ready;
         self.threads[index].ready_since = clock();
+        self.threads[index].ready_since_ns = crate::timer::monotonic_ns();
     }
     fn result(&mut self, tid: u64, result: u64) {
         if let Some(i) = self.thread(tid) {
@@ -174,6 +238,8 @@ impl Scheduler {
     }
 
     fn spawn(&mut self, image: &[u8], parent: u64, arguments: &[u8]) -> Result<u64, ()> {
+        if self.processes.len() >= MAX_PROCESSES || self.threads.len() >= MAX_THREADS { return Err(()); }
+        if parent != 0 && !self.can_create_child(parent) { return Err(()); }
         self.processes.try_reserve(1).map_err(|_| ())?;
         self.threads.try_reserve(1).map_err(|_| ())?;
         let pid = id(&NEXT_PID).ok_or(())?;
@@ -189,10 +255,18 @@ impl Scheduler {
             .process(parent)
             .map_or_else(descriptors::standard, |p| self.processes[p].descriptors);
         let uid = self.process(parent).map_or(0, |p| self.processes[p].uid);
+        let gid = self.process(parent).map_or(0, |p| self.processes[p].gid);
+        let limits = self.process(parent).map_or(HARD_LIMITS, |p| self.processes[p].limits);
+        let capabilities = self.process(parent).map_or(ROOT_CAPS, |p| self.processes[p].capabilities);
+        let syscall_filter = self.process(parent).map_or([u64::MAX; 2], |p| self.processes[p].syscall_filter);
+        if space.reserved_bytes() as u64 > limits[0] || limits[1] == 0 { return Err(()); }
         let process = try_box(Process {
             id: pid,
             parent,
             uid,
+            gid,
+            capabilities,
+            syscall_filter,
             space: Some(space),
             status: None,
             completed: Vec::new(),
@@ -202,6 +276,11 @@ impl Scheduler {
             next_stack: 1,
             free_stacks: Vec::new(),
             descriptors,
+            limits,
+            cpu_ns: 0,
+            dispatches: 0,
+            ready_wait_ns: 0,
+            max_ready_wait_ns: 0,
         })
         .map_err(|_| ())?;
         let thread = try_box(Thread {
@@ -214,6 +293,7 @@ impl Scheduler {
             state: State::Ready,
             priority,
             ready_since: clock(),
+            ready_since_ns: crate::timer::monotonic_ns(),
             slice: DEFAULT_SLICE,
             remaining: DEFAULT_SLICE,
             wait_order: 0,
@@ -234,6 +314,7 @@ impl Scheduler {
         argument: usize,
         priority: u8,
     ) -> Result<u64, ()> {
+        if self.threads.len() >= MAX_THREADS { return Err(()); }
         let p = self.process(pid).ok_or(())?;
         let slot = self.processes[p]
             .free_stacks
@@ -242,6 +323,11 @@ impl Scheduler {
             .unwrap_or(self.processes[p].next_stack);
         self.threads.try_reserve(1).map_err(|_| ())?;
         let live = self.threads.iter().filter(|t| t.process == pid).count();
+        if live as u64 >= self.processes[p].limits[1]
+            || !self.processes[p].space.as_ref().is_some_and(|s|
+                s.reserved_bytes().checked_add(crate::process_vm::STACK_BYTES)
+                    .is_some_and(|n| n as u64 <= self.processes[p].limits[0]))
+        { return Err(()); }
         self.processes[p]
             .completed
             .try_reserve(live + 1)
@@ -271,6 +357,7 @@ impl Scheduler {
             state: State::Ready,
             priority,
             ready_since: clock(),
+            ready_since_ns: crate::timer::monotonic_ns(),
             slice: DEFAULT_SLICE,
             remaining: DEFAULT_SLICE,
             wait_order: 0,
@@ -294,7 +381,8 @@ impl Scheduler {
 
     /// Fork a single-threaded process, preserving the calling register state.
     fn fork(&mut self, pid: u64, tid: u64, mut frame: Frame) -> Result<u64, ()> {
-        if self.threads.iter().filter(|t| t.process == pid).count() != 1 {
+        if self.processes.len() >= MAX_PROCESSES || self.threads.len() >= MAX_THREADS
+            || self.threads.iter().filter(|t| t.process == pid).count() != 1 || !self.can_create_child(pid) {
             return Err(());
         }
         let p = self.process(pid).ok_or(())?;
@@ -312,6 +400,10 @@ impl Scheduler {
         let next_stack = self.processes[p].next_stack;
         let descriptors = self.processes[p].descriptors;
         let uid = self.processes[p].uid;
+        let gid = self.processes[p].gid;
+        let capabilities = self.processes[p].capabilities;
+        let syscall_filter = self.processes[p].syscall_filter;
+        let limits = self.processes[p].limits;
         // The caller's extended state is currently live in the CPU.
         context::save_extended(&mut self.threads[t].extended);
         let space = self.space_mut(pid).ok_or(())?.fork()?;
@@ -320,6 +412,9 @@ impl Scheduler {
             id: child_pid,
             parent: pid,
             uid,
+            gid,
+            capabilities,
+            syscall_filter,
             space: Some(space),
             status: None,
             completed: Vec::new(),
@@ -329,6 +424,11 @@ impl Scheduler {
             next_stack,
             free_stacks,
             descriptors,
+            limits,
+            cpu_ns: 0,
+            dispatches: 0,
+            ready_wait_ns: 0,
+            max_ready_wait_ns: 0,
         })
         .map_err(|_| ())?;
         frame.rax = 0;
@@ -342,6 +442,7 @@ impl Scheduler {
             state: State::Ready,
             priority: self.threads[t].priority,
             ready_since: clock(),
+            ready_since_ns: crate::timer::monotonic_ns(),
             slice: self.threads[t].slice,
             remaining: self.threads[t].slice,
             wait_order: 0,
@@ -359,6 +460,7 @@ impl Scheduler {
             {
                 thread.state = State::Ready;
                 thread.ready_since = now;
+                thread.ready_since_ns = crate::timer::monotonic_ns();
             }
         }
     }
@@ -388,6 +490,13 @@ impl Scheduler {
         self.cursor = (i + 1) % n;
         self.threads[i].state = State::Running;
         self.threads[i].remaining = self.threads[i].slice;
+        let wait = crate::timer::monotonic_ns().saturating_sub(self.threads[i].ready_since_ns);
+        if let Some(p) = self.process(self.threads[i].process) {
+            let process = &mut self.processes[p];
+            process.dispatches = process.dispatches.saturating_add(1);
+            process.ready_wait_ns = process.ready_wait_ns.saturating_add(wait);
+            process.max_ready_wait_ns = process.max_ready_wait_ns.max(wait);
+        }
         Some(self.threads[i].id)
     }
 
@@ -484,15 +593,40 @@ impl Scheduler {
     }
 
     fn read(&mut self, pid: u64, address: u64, output: &mut [u8]) -> Result<(), ()> {
-        self.space_mut(pid)
+        let result = self.space_mut(pid)
             .ok_or(())?
-            .read(address as usize, output)
+            .read(address as usize, output);
+        if result.is_err() {
+            crate::security_audit::record(crate::security_audit::Event::InvalidUserBuffer, pid, 0);
+        }
+        result
     }
 
     fn write(&mut self, pid: u64, address: u64, bytes: &[u8]) -> Result<(), ()> {
-        self.space_mut(pid)
+        let result = self.space_mut(pid)
             .ok_or(())?
-            .write(address as usize, bytes)
+            .write(address as usize, bytes);
+        if result.is_err() {
+            crate::security_audit::record(crate::security_audit::Event::InvalidUserBuffer, pid, 1);
+        }
+        result
+    }
+
+    fn load_process_image(&self, pid: u64, path: &[u8]) -> Result<Vec<u8>, ()> {
+        if path.get(..9).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"/AUNIVRA/")) {
+            return crate::boot_files::load_program(path).map_err(|_| ());
+        }
+        // Verified boot permits only the signed kernel's boot-volume allowlist.
+        if cfg!(feature = "verified-boot") { return Err(()); }
+        let p = self.process(pid).ok_or(())?;
+        let credentials = crate::vfs::Credentials {
+            uid: self.processes[p].uid, gid: self.processes[p].gid,
+        };
+        let image = crate::vfs::lock().executable(path, credentials).ok_or(())?;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(image.len()).map_err(|_| ())?;
+        copy.extend_from_slice(&image);
+        Ok(copy)
     }
 
     fn load_path(&mut self, pid: u64, address: u64, length: u64) -> Result<u64, ()> {
@@ -501,8 +635,8 @@ impl Scheduler {
         }
         let mut path = [0u8; 128];
         self.read(pid, address, &mut path[..length as usize])?;
-        let image = crate::boot_files::load_program(&path[..length as usize]).map_err(|_| ())?;
-        self.spawn(image, pid, crate::startup::EMPTY)
+        let image = self.load_process_image(pid, &path[..length as usize])?;
+        self.spawn(&image, pid, crate::startup::EMPTY)
     }
 
     fn start_program(&mut self, pid: u64, tid: u64, f: Frame, replace: bool) -> u64 {
@@ -523,12 +657,12 @@ impl Scheduler {
         {
             return ERROR;
         }
-        let Ok(image) = crate::boot_files::load_program(&path[..path_length]) else {
+        let Ok(image) = self.load_process_image(pid, &path[..path_length]) else {
             return ERROR;
         };
         if !replace {
             return self
-                .spawn(image, pid, &arguments[..argument_length])
+                .spawn(&image, pid, &arguments[..argument_length])
                 .unwrap_or(ERROR);
         }
         let Some(p) = self.process(pid) else {
@@ -537,7 +671,7 @@ impl Scheduler {
         let Some(t) = self.thread(tid) else {
             return ERROR;
         };
-        let Ok((mut space, entry)) = AddressSpace::load(image, self.kernel_root) else {
+        let Ok((mut space, entry)) = AddressSpace::load(&image, self.kernel_root) else {
             return ERROR;
         };
         let Ok(top) = space.stack(0) else {
@@ -548,6 +682,7 @@ impl Scheduler {
         else {
             return ERROR;
         };
+        if space.reserved_bytes() as u64 > self.processes[p].limits[0] { return ERROR; }
         self.processes[p].space = Some(space);
         self.processes[p].completed.clear();
         self.processes[p].locks.clear();
@@ -790,6 +925,60 @@ impl Scheduler {
             .get(fd)
             .copied()
             .flatten()
+    }
+
+    /// Poll up to 64 descriptors without consuming data or blocking the caller.
+    fn poll_descriptors(&mut self, pid: u64, address: u64, count: u64) -> u64 {
+        const READ: u16 = 1;
+        const WRITE: u16 = 2;
+        const ERROR_EVENT: u16 = 4;
+        const HANGUP: u16 = 8;
+        const INVALID: u16 = 16;
+        if count > MAX_DESCRIPTORS as u64 { return ERROR; }
+        let size = count as usize * 16;
+        if size == 0 { return 0; }
+        if !self.space(pid).is_some_and(|s| s.valid(address as usize, size, true)) { return ERROR; }
+        let mut bytes = [0u8; MAX_DESCRIPTORS * 16];
+        if self.read(pid, address, &mut bytes[..size]).is_err() { return ERROR; }
+        if bytes[..size].chunks_exact(16).any(|entry| {
+            u16::from_le_bytes([entry[8], entry[9]]) & !(READ | WRITE) != 0 || entry[12..16] != [0; 4]
+        }) { return ERROR; }
+        let mut ready = 0;
+        for entry in bytes[..size].chunks_exact_mut(16) {
+            let fd = u64::from_le_bytes(entry[..8].try_into().unwrap());
+            let requested = u16::from_le_bytes([entry[8], entry[9]]);
+            let descriptor = usize::try_from(fd).ok().and_then(|fd| self.descriptor(pid, fd));
+            let (read, write, extra) = match descriptor {
+                Some(Descriptor::Input) => (crate::input::console_ready(), false, 0),
+                Some(Descriptor::Output | Descriptor::Error) => (false, true, 0),
+                Some(Descriptor::File(id)) => match crate::vfs::lock().descriptor_access(id) {
+                    Some(flags) => (flags & crate::vfs::READ != 0, flags & crate::vfs::WRITE != 0, 0),
+                    None => (false, false, INVALID),
+                },
+                Some(Descriptor::PipeRead(id)) => match self.pipe_index(id) {
+                    Some(i) => {
+                        let closed = !self.pipe_end(id, true);
+                        (self.pipes[i].len() != 0 || closed, false, if closed { HANGUP } else { 0 })
+                    }
+                    None => (false, false, INVALID),
+                },
+                Some(Descriptor::PipeWrite(id)) => match self.pipe_index(id) {
+                    Some(i) if self.pipe_end(id, false) => (false, self.pipes[i].available() != 0, 0),
+                    Some(_) => (false, false, HANGUP | ERROR_EVENT),
+                    None => (false, false, INVALID),
+                },
+                Some(Descriptor::Socket(id)) => match crate::net::readiness(id) {
+                    Some((read, write, closed)) => (read, write, if closed { HANGUP } else { 0 }),
+                    None => (false, false, INVALID),
+                },
+                None => (false, false, INVALID),
+            };
+            let events = extra | if read && requested & READ != 0 { READ } else { 0 }
+                | if write && requested & WRITE != 0 { WRITE } else { 0 };
+            entry[10..12].copy_from_slice(&events.to_le_bytes());
+            ready += u64::from(events != 0);
+        }
+        self.write(pid, address, &bytes[..size]).map_or(ERROR, |_| ready)
     }
 
     fn prune_pipes(&mut self) {
@@ -1134,13 +1323,29 @@ impl Scheduler {
             return ERROR;
         };
         let uid = self.processes[p].uid;
+        let gid = self.processes[p].gid;
+        let credentials = crate::vfs::Credentials { uid, gid };
+        if f.rax == 79 { return gid; }
+        if f.rax == 80 {
+            if f.rdi > u32::MAX as u64 || gid != f.rdi
+                && (uid != 0 || self.processes[p].capabilities & CAP_IDENTITY == 0) {
+                crate::security_audit::record(crate::security_audit::Event::PermissionDenied, pid, 80);
+                return ERROR;
+            }
+            self.processes[p].gid = f.rdi;
+            return 0;
+        }
         if f.rax == 48 {
             return uid;
         }
         if f.rax == 49 {
-            if f.rdi > u32::MAX as u64 || uid != 0 && uid != f.rdi {
+            if f.rdi > u32::MAX as u64 || uid != f.rdi
+                && (uid != 0 || self.processes[p].capabilities & CAP_IDENTITY == 0) {
+                crate::security_audit::record(crate::security_audit::Event::PermissionDenied, pid, 49);
                 return ERROR;
             }
+            if uid == 0 && gid == 0 && f.rdi != 0 { self.processes[p].gid = f.rdi; }
+            if f.rdi != 0 { self.processes[p].capabilities = 0; }
             self.processes[p].uid = f.rdi;
             return 0;
         }
@@ -1161,7 +1366,7 @@ impl Scheduler {
             return ERROR;
         }
         let path = &path[..length];
-        match f.rax {
+        let result = match f.rax {
             41 => {
                 let Some(fd) = self.processes[p]
                     .descriptors
@@ -1170,21 +1375,21 @@ impl Scheduler {
                 else {
                     return ERROR;
                 };
-                let Some(id) = crate::vfs::lock().open(path, uid, f.rdx, f.r10) else {
-                    return ERROR;
+                let Some(id) = crate::vfs::lock().open(path, credentials, f.rdx, f.r10) else {
+                    return denied(pid, f.rax);
                 };
                 self.processes[p].descriptors[fd] = Some(Descriptor::File(id));
                 fd as u64
             }
             43 => crate::vfs::lock()
-                .mkdir(path, uid, f.rdx)
+                .mkdir(path, credentials, f.rdx)
                 .map_or(ERROR, |_| 0),
             44 if f.rdx <= 1 => crate::vfs::lock()
-                .remove(path, uid, f.rdx == 1)
+                .remove(path, credentials, f.rdx == 1)
                 .map_or(ERROR, |_| 0),
             45 => {
-                let Some(stat) = crate::vfs::lock().stat(path, uid) else {
-                    return ERROR;
+                let Some(stat) = crate::vfs::lock().stat(path, credentials) else {
+                    return denied(pid, f.rax);
                 };
                 let bytes = unsafe {
                     core::slice::from_raw_parts(stat.as_ptr().cast::<u8>(), size_of_val(&stat))
@@ -1192,7 +1397,7 @@ impl Scheduler {
                 self.write(pid, f.rdx, bytes).map_or(ERROR, |_| 0)
             }
             46 => crate::vfs::lock()
-                .chmod(path, uid, f.rdx)
+                .chmod(path, credentials, f.rdx)
                 .map_or(ERROR, |_| 0),
             47 => {
                 let capacity = f.r10 as usize;
@@ -1200,13 +1405,35 @@ impl Scheduler {
                 if capacity == 0 || capacity > bytes.len() {
                     return ERROR;
                 }
-                let Some(n) = crate::vfs::lock().list(path, uid, &mut bytes[..capacity]) else {
-                    return ERROR;
+                let Some(n) = crate::vfs::lock().list(path, credentials, &mut bytes[..capacity]) else {
+                    return denied(pid, f.rax);
                 };
                 self.write(pid, f.rdx, &bytes[..n])
                     .map_or(ERROR, |_| n as u64)
             }
+            74 => {
+                let Some(times) = crate::vfs::lock().stat_times(path, credentials) else {
+                    return denied(pid, f.rax);
+                };
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(times.as_ptr().cast::<u8>(), size_of_val(&times))
+                };
+                self.write(pid, f.rdx, bytes).map_or(ERROR, |_| 0)
+            }
+            82 => crate::vfs::lock().group(path, credentials).unwrap_or(ERROR),
+            83 => {
+                if uid != 0 || self.processes[p].capabilities & CAP_IDENTITY == 0 {
+                    crate::security_audit::record(crate::security_audit::Event::PermissionDenied, pid, 83);
+                    return ERROR;
+                }
+                crate::vfs::lock().set_group(path, credentials, f.rdx).map_or(ERROR, |_| 0)
+            }
             _ => ERROR,
+        };
+        if result == ERROR {
+            denied(pid, f.rax)
+        } else {
+            result
         }
     }
 
@@ -1215,6 +1442,28 @@ impl Scheduler {
             return ERROR;
         };
         let uid = self.processes[p].uid;
+        if f.rax == 66 {
+            if uid != 0 || self.processes[p].capabilities & CAP_NETWORK == 0 {
+                crate::security_audit::record(crate::security_audit::Event::PermissionDenied, pid, 66);
+                return ERROR;
+            }
+            let mut bytes = [0; 12];
+            if self.read(pid, f.rdi, &mut bytes).is_err() { return ERROR; }
+            let address = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+            let mask = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let gateway = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+            return crate::net::configure(address, mask, gateway).map_or(ERROR, |_| 0);
+        }
+        if f.rax == 67 {
+            let Some(mac) = crate::virtio_net::mac() else { return ERROR; };
+            return self.write(pid, f.rdi, &mac).map_or(ERROR, |_| 0);
+        }
+        if f.rax == 87 {
+            let Some(values) = crate::net::statistics() else { return ERROR; };
+            // SAFETY: the array contains six contiguous initialized u64 values.
+            let bytes = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(&values)) };
+            return self.write(pid, f.rdi, bytes).map_or(ERROR, |_| 0);
+        }
         if f.rax == 53 {
             if f.rdi != 2 || !matches!(f.rsi, 1 | 2) {
                 return ERROR;
@@ -1242,10 +1491,14 @@ impl Scheduler {
             return ERROR;
         };
         match f.rax {
+            68 => crate::net::state(id).unwrap_or(ERROR),
             54 => {
                 let (Ok(ip), Ok(port)) = (u32::try_from(f.rsi), u16::try_from(f.rdx)) else {
                     return ERROR;
                 };
+                if uid != 0 && port != 0 && port < 1024 {
+                    return denied(pid, f.rax);
+                }
                 crate::net::bind(id, ip, port, uid).map_or(ERROR, |_| 0)
             }
             55 => {
@@ -1315,6 +1568,12 @@ impl Scheduler {
             return false;
         };
         let pid = self.threads[t].process;
+        let Some(p) = self.process(pid) else { return false; };
+        if f.rax < 128 && self.processes[p].syscall_filter[(f.rax / 64) as usize] & (1 << (f.rax % 64)) == 0 {
+            crate::security_audit::record(crate::security_audit::Event::PermissionDenied, pid, f.rax);
+            self.result(tid, ERROR);
+            return true;
+        }
         let result = match f.rax {
             0 => {
                 if pid == self.root {
@@ -1538,7 +1797,12 @@ impl Scheduler {
             },
             30 => 1, // ABI version
             31 => {
-                if f.rsi > 3 {
+                let size = f.rdi.checked_add(4095).map(|n| n & !4095);
+                let allowed = self.process(pid).and_then(|p| {
+                    let used = self.processes[p].space.as_ref()?.reserved_bytes() as u64;
+                    used.checked_add(size?).filter(|&n| n <= self.processes[p].limits[0])
+                }).is_some();
+                if f.rsi > 3 || !allowed {
                     ERROR
                 } else {
                     self.space_mut(pid)
@@ -1594,7 +1858,7 @@ impl Scheduler {
             }
             38 => self.duplicate(pid, f.rdi as usize, f.rsi),
             39 | 40 => self.start_program(pid, tid, f, f.rax == 40),
-            41..=49 => self.vfs_call(pid, f),
+            41..=49 | 74 | 79 | 80 | 82 | 83 => self.vfs_call(pid, f),
             50 => u64::from(!crate::persist::sync()) * ERROR,
             51 => {
                 let Some(device) = crate::pci::devices().nth(f.rdi as usize) else {
@@ -1617,7 +1881,7 @@ impl Scheduler {
                 self.write(pid, f.rsi, &bytes).map_or(ERROR, |_| 0)
             }
             52 => crate::pci::devices().count() as u64,
-            53..=57 | 60..=63 => self.network_call(pid, f),
+            53..=57 | 60..=63 | 66..=68 | 87 => self.network_call(pid, f),
             58 => {
                 if f.rsi > 256 {
                     ERROR
@@ -1648,6 +1912,72 @@ impl Scheduler {
                 };
                 self.write(pid, f.rdi, bytes).map_or(ERROR, |_| 0)
             }
+            69 => crate::timer::monotonic_ns(),
+            70 => crate::timer::resolution_ns(),
+            73 => {
+                let allowed = self.process(pid).and_then(|p| {
+                    let used = self.processes[p].space.as_ref()?.reserved_bytes() as u64;
+                    used.checked_add(2 << 20).filter(|&n| n <= self.processes[p].limits[0])
+                }).is_some();
+                if f.rdi > 1 || !allowed {
+                    ERROR
+                } else {
+                    self.space_mut(pid)
+                        .and_then(|s| s.map_large(f.rdi != 0).ok())
+                        .map_or(ERROR, |address| address as u64)
+                }
+            }
+            71 => self.resource_limit(pid, f.rdi, f.rsi, f.rdx),
+            72 => {
+                let Some(values) = self.process_statistics(pid) else { self.result(tid, ERROR); return true; };
+                let bytes = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(&values)) };
+                self.write(pid, f.rdi, bytes).map_or(ERROR, |_| 0)
+            }
+            75 => crate::rtc::unix_ns().unwrap_or(ERROR),
+            76 => self.space_mut(pid)
+                .and_then(|space| space.protect_anonymous(f.rdi as usize, f.rsi as usize, f.rdx).ok())
+                .map_or(ERROR, |_| 0),
+            77 => self.poll_descriptors(pid, f.rdi, f.rsi),
+            78 => {
+                let allowed = self.process(pid).and_then(|p| {
+                    let used = self.processes[p].space.as_ref()?.reserved_bytes() as u64;
+                    let size = f.rdx.checked_add(4095)? & !4095;
+                    used.checked_add(size).filter(|&n| n <= self.processes[p].limits[0])
+                }).is_some();
+                let file = usize::try_from(f.rdi).ok()
+                    .and_then(|fd| self.descriptor(pid, fd))
+                    .and_then(|descriptor| match descriptor {
+                        Descriptor::File(handle) => crate::vfs::lock().map_snapshot(handle),
+                        _ => None,
+                    });
+                if !allowed {
+                    ERROR
+                } else {
+                    file.and_then(|data| self.space_mut(pid)?.map_file(data, f.rsi as usize, f.rdx as usize).ok())
+                        .map_or(ERROR, |address| address as u64)
+                }
+            }
+            // Read one bounded audit record. Only the kernel can modify records.
+            81 => {
+                if self.processes[p].uid != 0 || self.processes[p].capabilities & CAP_AUDIT == 0 {
+                    crate::security_audit::record(crate::security_audit::Event::PermissionDenied, pid, 81);
+                    ERROR
+                } else if let Some(record) = crate::security_audit::read(f.rdi) {
+                    let bytes = unsafe { core::slice::from_raw_parts(record.as_ptr().cast::<u8>(), size_of_val(&record)) };
+                    self.write(pid, f.rsi, bytes).map_or(ERROR, |_| record[0] + 1)
+                } else { 0 }
+            }
+            // Filters and capabilities can only be reduced and are inherited by children.
+            84 => {
+                let old = self.processes[p].syscall_filter;
+                if f.rdi & 1 == 0 || f.rdi & !old[0] != 0 || f.rsi & !old[1] != 0 { ERROR }
+                else { self.processes[p].syscall_filter = [f.rdi, f.rsi]; 0 }
+            }
+            85 => {
+                if f.rdi & !self.processes[p].capabilities != 0 { ERROR }
+                else { self.processes[p].capabilities = f.rdi; 0 }
+            }
+            86 => self.processes[p].capabilities,
             29 => {
                 if f.rdi > 7 {
                     ERROR
@@ -1663,7 +1993,10 @@ impl Scheduler {
                     0
                 }
             }
-            _ => ERROR,
+            _ => {
+                crate::security_audit::record(crate::security_audit::Event::InvalidSyscall, pid, f.rax.min(0xffff));
+                ERROR
+            }
         };
         self.result(tid, result);
         true
@@ -1709,7 +2042,8 @@ pub fn run(image: &[u8], kernel_root: u64) -> bool {
         return false;
     }
     crate::persist::mount();
-    let baseline = unsafe { (&*ptr::addr_of!(crate::PAGE_ALLOCATOR)).allocated_bytes() };
+    crate::heap::drain_quarantine();
+    let baseline = crate::PAGE_ALLOCATOR.lock().allocated_bytes();
     let baseline_heap = crate::heap::mapped_bytes() as u64;
     let mut scheduler = Scheduler::new(kernel_root);
     let root = match scheduler.spawn(image, 0, crate::startup::EMPTY) {
@@ -1745,8 +2079,17 @@ pub fn run(image: &[u8], kernel_root: u64) -> bool {
                     scheduler.end_process(root, ERROR);
                     break;
                 }
-                // Wait for the timer or an input interrupt. The timer wakes sleepers.
+                // HPET supplies a one-shot deadline when no network polling is needed.
+                let deadline = scheduler.threads.iter().filter_map(|thread| match thread.state {
+                    State::Sleeping(tick) => Some(tick.saturating_mul(1_000_000_000 / crate::timer::TICKS_PER_SECOND)),
+                    _ => None,
+                }).min();
+                let tickless = !crate::net::needs_poll() && crate::hpet::begin_idle(deadline);
                 unsafe { asm!("sti", "hlt", "cli", options(nostack)) };
+                if tickless {
+                    crate::hpet::end_idle();
+                }
+                crate::net::tick();
                 continue;
             }
         };
@@ -1759,6 +2102,14 @@ pub fn run(image: &[u8], kernel_root: u64) -> bool {
             current = None;
             continue;
         };
+        let mut return_frame = scheduler.threads[index].frame;
+        if !scheduler.space(pid).is_some_and(|space| return_frame.prepare_user_return(space)) {
+            crate::security_audit::record(crate::security_audit::Event::InvalidReturn, pid, tid);
+            scheduler.end_process(pid, ERROR);
+            current = None;
+            continue;
+        }
+        scheduler.threads[index].frame = return_frame;
         let start = cycles();
         if previous != Some(tid) {
             if let Some(old) = previous.and_then(|id| scheduler.thread(id)) {
@@ -1773,13 +2124,19 @@ pub fn run(image: &[u8], kernel_root: u64) -> bool {
             previous = Some(tid);
         }
         crate::emergency_stack::set_kernel_stack(scheduler.threads[index].kernel_stack.top());
+        let entered_ns = crate::timer::monotonic_ns();
         let frame =
             unsafe { context::enter(&scheduler.threads[index].frame, root_table, kernel_root) };
+        let elapsed_ns = crate::timer::monotonic_ns().saturating_sub(entered_ns);
+        if let Some(p) = scheduler.process(pid) {
+            scheduler.processes[p].cpu_ns = scheduler.processes[p].cpu_ns.saturating_add(elapsed_ns);
+        }
         scheduler.threads[index].frame = frame;
         current = Some(tid);
 
         if frame.vector == context::TIMER {
             crate::timer::timer_irq();
+            crate::net::tick();
         }
         if CANCEL.swap(false, Ordering::AcqRel) {
             INTERRUPTED.store(true, Ordering::Release);
@@ -1815,24 +2172,32 @@ pub fn run(image: &[u8], kernel_root: u64) -> bool {
                     .space_mut(pid)
                     .is_some_and(|space| space.resolve_fault(address, frame.error))
                 {
+                    crate::security_audit::record(crate::security_audit::Event::UserFault, pid, frame.vector);
                     serial_write("AUNIVRA: USER_FAULT vector=0x");
                     serial_hex(frame.vector);
                     serial_write(" error=0x");
                     serial_hex(frame.error);
-                    serial_write(" ip=0x");
-                    serial_hex(frame.rip);
+                    #[cfg(feature = "diagnostic-addresses")]
+                    {
+                        serial_write(" ip=0x");
+                        serial_hex(frame.rip);
+                    }
                     serial_write("\n");
                     scheduler.end_process(pid, ERROR);
                     current = None;
                 }
             }
             vector => {
+                crate::security_audit::record(crate::security_audit::Event::UserFault, pid, vector);
                 serial_write("AUNIVRA: USER_FAULT vector=0x");
                 serial_hex(vector);
                 serial_write(" error=0x");
                 serial_hex(frame.error);
-                serial_write(" ip=0x");
-                serial_hex(frame.rip);
+                #[cfg(feature = "diagnostic-addresses")]
+                {
+                    serial_write(" ip=0x");
+                    serial_hex(frame.rip);
+                }
                 serial_write("\n");
                 scheduler.end_process(pid, ERROR);
                 current = None;
@@ -1847,8 +2212,9 @@ pub fn run(image: &[u8], kernel_root: u64) -> bool {
         fs.retain_files(|_| false);
         fs.trim();
     }
+    crate::heap::drain_quarantine();
     serial_line("AUNIVRA: USER_PROCESS_RETURNED");
-    let after = unsafe { (&*ptr::addr_of!(crate::PAGE_ALLOCATOR)).allocated_bytes() };
+    let after = crate::PAGE_ALLOCATOR.lock().allocated_bytes();
     let after_heap = crate::heap::mapped_bytes() as u64;
     // The RAM filesystem may retain kernel heap pages after processes exit.
     if after.checked_sub(after_heap) == baseline.checked_sub(baseline_heap) {

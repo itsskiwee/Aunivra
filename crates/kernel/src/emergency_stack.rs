@@ -12,6 +12,8 @@ struct EmergencyStack {
 }
 
 static mut DOUBLE_FAULT_STACK: EmergencyStack = EmergencyStack { _bytes: [0; 4096] };
+#[cfg(target_arch = "x86_64")]
+static mut NMI_STACK: EmergencyStack = EmergencyStack { _bytes: [0; 4096] };
 static mut CURRENT_TSS: [u8; TSS_SIZE] = [0; TSS_SIZE];
 #[cfg(target_arch = "x86")]
 static mut DOUBLE_FAULT_TSS: [u8; TSS_SIZE] = [0; TSS_SIZE];
@@ -38,7 +40,11 @@ pub fn descriptors() -> [u64; 2] {
             current
                 .add(36)
                 .cast::<usize>()
-                .write_unaligned(stack.addr())
+                .write_unaligned(stack.addr());
+            // IST2 gives NMIs an independent stack even during a stack switch.
+            current.add(44).cast::<usize>().write_unaligned(
+                (&raw mut NMI_STACK).cast::<u8>().addr() + 4096,
+            );
         };
         [low, (current.addr() >> 32) as u64]
     }
@@ -97,7 +103,7 @@ pub fn set_kernel_stack(stack_top: usize) {
     }
 }
 
-#[cfg(target_arch = "x86")]
+#[cfg(all(target_arch = "x86", feature = "diagnostic-addresses"))]
 pub fn saved_instruction_pointer() -> usize {
     // A double-fault task switch saves EIP in the outgoing TSS.
     unsafe {

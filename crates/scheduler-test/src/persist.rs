@@ -20,6 +20,14 @@ fn write_version(version: &[u8]) {
     check(fd != sdk::ERROR);
     check(sdk::write_fd(fd, version) == version.len() as u64);
     check(sdk::close(fd));
+    let times = sdk::file_times(b"/data/state").unwrap_or_else(|| { check(false); sdk::FileTimes::default() });
+    check(times.created != 0 && times.modified >= times.created);
+    let fd = sdk::open(b"/data/times", sdk::WRITE | sdk::CREATE | sdk::TRUNCATE, 0o600);
+    check(fd != sdk::ERROR);
+    for time in [times.created, times.modified, times.accessed, times.changed] {
+        check(sdk::write_fd(fd, &time.to_le_bytes()) == 8);
+    }
+    check(sdk::close(fd));
     // Exercise multiple device queue wraps during commit and readback.
     let fd = sdk::open(
         b"/data/padding",
@@ -44,6 +52,14 @@ extern "C" fn _start() -> ! {
         write_version(b"two");
         sdk::write(b"PERSIST_WRITTEN\n");
     } else {
+        let times = sdk::file_times(b"/data/state").unwrap_or_else(|| { check(false); sdk::FileTimes::default() });
+        let saved = sdk::open(b"/data/times", sdk::READ, 0);
+        check(saved != sdk::ERROR);
+        for time in [times.created, times.modified, times.accessed, times.changed] {
+            let mut encoded = [0; 8];
+            check(sdk::read_fd(saved, &mut encoded) == 8 && u64::from_le_bytes(encoded) == time);
+        }
+        check(sdk::close(saved));
         let mut bytes = [0; 3];
         check(sdk::read_fd(fd, &mut bytes) == 3);
         check(sdk::close(fd));

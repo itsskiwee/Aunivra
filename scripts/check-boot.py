@@ -14,11 +14,15 @@ ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 QEMU_DIR = Path("C:/msys64/ucrt64")
 FONT = (ROOT / "crates/kernel/src/font8x16.bin").read_bytes()
+def prompt_row(mode):
+    # The 64-bit boot program writes USER_HELLO before the shell prompt.
+    return 4 if mode == "pentium2" else 5
 
 
 class Machine:
     def __init__(self, mode, image, log, qemu, ovmf, *, debugger=False, serial=True,
-                 no_8042=False, no_acpi=False, memory_mb=None, snapshot=True, nvme=False, virtio=False, cores=1):
+                 no_8042=False, no_acpi=False, memory_mb=None, snapshot=True, nvme=False, virtio=False, cores=1,
+                 network=False, extra_devices=()):
         self.log = BUILD / f"{log}.log"
         self.log.unlink(missing_ok=True)
         address = self.free_address()
@@ -49,9 +53,11 @@ class Machine:
              "-device", "virtio-blk-pci,drive=aunivra_virtio,disable-modern=on,bootindex=1"]
             if virtio else ["-drive", f"format=raw,file={image},snapshot={'on' if snapshot else 'off'}"]
         )
+        net = ["-netdev", "user,id=aunivra_net", "-device",
+               "virtio-net-pci,netdev=aunivra_net,disable-modern=on"] if network else []
         self.process = subprocess.Popen(
             [qemu, "-accel", "tcg,tb-size=64", "-smp", str(cores), *firmware,
-             *disk,
+             *disk, *net, *extra_devices,
              "-display", "none", "-no-reboot", "-serial", f"file:{self.log}" if serial else "none",
              "-qmp", f"tcp:{address[0]}:{address[1]},server=on,wait=off", *debug_args],
             cwd=BUILD,
@@ -187,16 +193,17 @@ def check_console(vm, mode):
     for marker in ("KERNEL_ENTRY", "BOOT_INFO_OK", "FRAMEBUFFER_READY", "IDENTITY_MAP_REMOVED"):
         assert f"AUNIVRA: {marker}" in text
     vm.idle()
+    row = prompt_row(mode)
     screen = vm.screenshot(f"idle-{mode}")
-    glyph(screen, 0, 4, "/")
-    glyph(screen, 1, 4, ">")
-    glyph(screen, 2, 4, " ")
+    glyph(screen, 0, row, "/")
+    glyph(screen, 1, row, ">")
+    glyph(screen, 2, row, " ")
     for key in ("a", "b", "backspace"):
         vm.key(key)
         vm.idle()
     screen = vm.screenshot(f"echo-{mode}")
-    glyph(screen, 3, 4, "a")
-    glyph(screen, 4, 4, " ")
+    glyph(screen, 3, row, "a")
+    glyph(screen, 4, row, " ")
 
     columns = screen[0] // 8
     for _ in range(columns - 4):
@@ -204,14 +211,14 @@ def check_console(vm, mode):
     vm.key("b")
     vm.idle()
     screen = vm.screenshot(f"wrap-{mode}")
-    glyph(screen, columns - 1, 4, "a")
-    glyph(screen, 0, 5, "b")
+    glyph(screen, columns - 1, row, "a")
+    glyph(screen, 0, row + 1, "b")
     vm.key("backspace")
     vm.key("backspace")
     vm.idle()
     screen = vm.screenshot(f"erase-{mode}")
-    glyph(screen, 0, 5, " ")
-    glyph(screen, columns - 1, 4, " ")
+    glyph(screen, 0, row + 1, " ")
+    glyph(screen, columns - 1, row, " ")
 
     rows = screen[1] // 16
     for _ in range(rows + 3):
@@ -228,6 +235,7 @@ def check_console(vm, mode):
 
 
 def check_idle_edge(vm, mode):
+    row = prompt_row(mode)
     vm.wait(lambda: "AUNIVRA: KEYBOARD_READY" in vm.serial())
     vm.idle()
     # Put PIT channel 0 in one-shot mode with a count of one. After its
@@ -242,7 +250,7 @@ def check_idle_edge(vm, mode):
 
     vm.wait(pit_expired)
     vm.send_bytes(0x1e)
-    wait_glyph(vm, f"idle-edge-{mode}", 3, 4, "a")
+    wait_glyph(vm, f"idle-edge-{mode}", 3, row, "a")
     registers = vm.idle()
     # HLT saves the next IP. The preceding two bytes must be STI; HLT.
     address = int(re.search(r"(?:RIP|EIP)=([0-9a-f]+)", registers)[1], 16) - 2
@@ -278,7 +286,7 @@ def check_idle_edge(vm, mode):
         vm.inject_byte(0x30)
         assert packet(f"z1,{address:x},1") == b"OK"
         packet("c", receive=False)
-        wait_glyph(vm, f"idle-edge-{mode}", 4, 4, "b")
+        wait_glyph(vm, f"idle-edge-{mode}", 4, row, "b")
         # Restore the kernel's PIT mode 3 and 100 Hz divisor (11931).
         vm.qtest("outb 0x43 0x36")
         vm.qtest("outb 0x40 0x9b")
@@ -293,15 +301,16 @@ def check_idle_edge(vm, mode):
     vm.send_bytes(0x3a, 0x3a, 0xba, 0x21, 0xa1, 0x36, 0x22, 0xa2, 0xb6,
                   0x3a, 0xba, 0xe1, 0x1d, 0x45, 0xe1, 0x9d, 0xc5,
                   0xe1, 0x1d, 0x23, 0xa3)
-    wait_glyph(vm, f"scancodes-{mode}", 10, 4, "h")
+    wait_glyph(vm, f"scancodes-{mode}", 10, row, "h")
     screen = vm.screenshot(f"scancodes-{mode}")
     for column, char in enumerate("abcDeFgh ", start=3):
-        glyph(screen, column, 4, char)
+        glyph(screen, column, row, char)
 
     # A keyboard overrun in a partial extended sequence must report an error
     # and allow the next Enter through. Check the production IRQ1 path.
     vm.send_bytes(0xe0, 0x00, 0x1c, 0x9c)
-    wait_glyph(vm, f"malformed-{mode}", 0, 6, "/")
+    # Enter prints the unknown-command diagnostic before the next prompt.
+    wait_glyph(vm, f"malformed-{mode}", 0, row + 2, "/")
     assert vm.serial().count("AUNIVRA: KEYBOARD_DATA_ERROR") == 1
     assert "AUNIVRA: EXCEPTION" not in vm.serial()
 
@@ -310,7 +319,7 @@ def check_idle_edge(vm, mode):
     vm.send_bytes(0x04, 0x1e, aux=True)
     vm.send_bytes(0x2c, 0xac)
     vm.send_bytes(0x40, 0xc8, aux=True)
-    wait_glyph(vm, f"interleaved-{mode}", 3, 6, "z")
+    wait_glyph(vm, f"interleaved-{mode}", 3, row + 2, "z")
     vm.wait(lambda: "AUNIVRA: POINTER dx=-192 dy=200 buttons=6" in vm.serial())
     # X counter overflow suppresses X motion but preserves Y and buttons.
     vm.send_bytes(0x69, 0xff, 0xfe, aux=True)
@@ -333,15 +342,16 @@ def check_pointer(vm):
 
 
 def check_input_fixture(vm, mode):
+    row = prompt_row(mode)
     vm.wait(lambda: "AUNIVRA: SPURIOUS_IRQ_RETURNED" in vm.serial())
     vm.wait(lambda: "AUNIVRA: MOUSE_QUEUE_OVERFLOW" in vm.serial())
-    wait_glyph(vm, f"overflow-{mode}", 17, 4, "o")
+    wait_glyph(vm, f"overflow-{mode}", 17, row, "o")
     check_pointer(vm)
     vm.key("p")
-    wait_glyph(vm, f"overflow-{mode}", 18, 4, "p")
+    wait_glyph(vm, f"overflow-{mode}", 18, row, "p")
     screen = vm.screenshot(f"overflow-{mode}")
     for col, char in enumerate("abcdefghijklmnop ", start=3):
-        glyph(screen, col, 4, char)
+        glyph(screen, col, row, char)
     log = vm.serial()
     for marker in ("KEYBOARD_DATA_ERROR", "KEYBOARD_QUEUE_OVERFLOW", "MOUSE_QUEUE_OVERFLOW"):
         assert log.count("AUNIVRA: " + marker) == 1
@@ -366,7 +376,8 @@ def main():
             marker = "AUNIVRA: EXCEPTION vector=0x0000000000000006"
             vm.wait(lambda: marker in vm.serial())
             assert vm.serial().index("IDENTITY_MAP_REMOVED") < vm.serial().index(marker)
-            assert "error=0x0000000000000000 ip=0x" in vm.serial()
+            assert "error=0x0000000000000000" in vm.serial()
+            assert " ip=0x" not in vm.serial()[vm.serial().index(marker):].splitlines()[0]
             assert "KEYBOARD_READY" not in vm.serial()
             vm.idle()
         with Machine(mode, "aunivra-hybrid-exception-error.img", f"exception-error-{mode}",
@@ -408,7 +419,8 @@ def main():
         text = vm.wait(lambda: "AUNIVRA: IDLE" in vm.serial() and vm.serial())
         assert "AUNIVRA: KEYBOARD_UNAVAILABLE" in text
         assert "AUNIVRA: MOUSE_UNAVAILABLE" in text
-        vm.wait(lambda: "AUNIVRA: TIMER_TICK" in vm.serial())
+        # The first tick may occur during the boot program, before the shell
+        # starts reporting ticks. Two elapsed seconds prove the timer is live.
         vm.wait(lambda: vm.serial().count("AUNIVRA: TIMER_ALIVE") >= 2)
         vm.idle()
         print("PASS BIOS without 8042", flush=True)
@@ -416,7 +428,7 @@ def main():
                  serial=False) as vm:
         def prompt_visible():
             try:
-                glyph(vm.screenshot("no-com1"), 0, 4, "/")
+                glyph(vm.screenshot("no-com1"), 0, prompt_row("max"), "/")
             except (AssertionError, ValueError):
                 return False
             return True

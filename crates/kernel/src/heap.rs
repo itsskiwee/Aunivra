@@ -21,7 +21,21 @@ struct Slab {
     free: usize,
     used: usize,
     class: usize,
+    live: u64,
+    quarantined: u64,
+    cookie: usize,
 }
+
+const SLAB_COOKIE: usize = 0x6d62_08d9_a712_ef43;
+const MAX_RUNS: usize = 256;
+const QUARANTINE_SLOTS: usize = 32;
+#[derive(Clone, Copy)]
+struct Run {
+    address: usize,
+    size: usize,
+    align: usize,
+}
+const EMPTY_RUN: Run = Run { address: 0, size: 0, align: 0 };
 
 struct Heap {
     root: u64,
@@ -29,6 +43,10 @@ struct Heap {
     bits: [u64; PAGES / 64],
     hint: usize,
     slabs: [usize; CLASSES.len()],
+    runs: [Run; MAX_RUNS],
+    quarantine: [usize; QUARANTINE_SLOTS],
+    quarantine_head: usize,
+    quarantine_len: usize,
     pages: usize,
 }
 
@@ -38,6 +56,10 @@ static HEAP: SpinLock<Heap> = SpinLock::new(Heap {
     bits: [0; PAGES / 64],
     hint: 0,
     slabs: [0; CLASSES.len()],
+    runs: [EMPTY_RUN; MAX_RUNS],
+    quarantine: [0; QUARANTINE_SLOTS],
+    quarantine_head: 0,
+    quarantine_len: 0,
     pages: 0,
 });
 
@@ -75,7 +97,7 @@ fn write_entry(table: u64, index: usize, value: u64, window: &mut Window) -> Res
 }
 
 fn allocate_physical(window: &mut Window) -> Result<u64, ()> {
-    let allocator = unsafe { &mut *ptr::addr_of_mut!(crate::PAGE_ALLOCATOR) };
+    let mut allocator = crate::PAGE_ALLOCATOR.lock();
     let page = allocator.allocate_page(PHYSICAL_ADDRESS_LIMIT).ok_or(())?;
     if let Some(address) = window.map_ram_page(0, page) {
         unsafe { ptr::write_bytes(address, 0, PAGE) };
@@ -87,7 +109,7 @@ fn allocate_physical(window: &mut Window) -> Result<u64, ()> {
 }
 
 fn free_physical(page: u64) {
-    let allocator = unsafe { &mut *ptr::addr_of_mut!(crate::PAGE_ALLOCATOR) };
+    let mut allocator = crate::PAGE_ALLOCATOR.lock();
     assert!(
         allocator.free_page(page).is_ok(),
         "invalid heap page release"
@@ -123,6 +145,26 @@ fn empty_table(table: u64, window: &mut Window) -> bool {
 }
 
 impl Heap {
+    fn slab_address(&self, base: usize) -> bool {
+        base >= BASE && base < BASE + PAGES * PAGE && base & (PAGE - 1) == 0
+            && self.bit((base - BASE) / PAGE)
+    }
+
+    fn check_slab(&self, base: usize, class: usize) {
+        assert!(self.slab_address(base), "invalid slab address");
+        let header = unsafe { &*(base as *const Slab) };
+        assert!(header.class == class && header.cookie == (base ^ SLAB_COOKIE)
+            && header.live & header.quarantined == 0
+            && header.used == (header.live | header.quarantined).count_ones() as usize, "corrupt slab metadata");
+    }
+
+    fn slot_bit(base: usize, address: usize, class: usize) -> u64 {
+        let size = CLASSES[class];
+        let offset = address.checked_sub(base).expect("invalid slab slot");
+        assert!(offset >= size && offset < PAGE && offset % size == 0, "invalid slab slot");
+        1u64 << (offset / size)
+    }
+
     fn bit(&self, i: usize) -> bool {
         self.bits[i / 64] & (1 << (i % 64)) != 0
     }
@@ -241,7 +283,12 @@ impl Heap {
     fn small(&mut self, class: usize) -> Option<usize> {
         let size = CLASSES[class];
         let mut slab = self.slabs[class];
-        while slab != 0 && unsafe { (*(slab as *const Slab)).free } == 0 {
+        let mut visited = 0;
+        while slab != 0 {
+            self.check_slab(slab, class);
+            if unsafe { (*(slab as *const Slab)).free } != 0 { break; }
+            visited += 1;
+            assert!(visited <= self.pages, "cyclic slab list");
             slab = unsafe { (*(slab as *const Slab)).next };
         }
         if slab == 0 {
@@ -255,6 +302,9 @@ impl Heap {
                     free: 0,
                     used: 0,
                     class,
+                    live: 0,
+                    quarantined: 0,
+                    cookie: slab ^ SLAB_COOKIE,
                 });
                 if next != 0 {
                     (*(next as *mut Slab)).prev = slab;
@@ -270,16 +320,51 @@ impl Heap {
         unsafe {
             let header = &mut *(slab as *mut Slab);
             let slot = header.free;
+            let bit = Self::slot_bit(slab, slot, class);
+            assert!((header.live | header.quarantined) & bit == 0, "allocated slab slot on free list");
             header.free = (slot as *const usize).read();
+            header.live |= bit;
             header.used += 1;
             Some(slot)
         }
     }
 
-    fn free_small(&mut self, address: usize) {
+    fn free_small(&mut self, address: usize, class: usize) {
         let base = address & !(PAGE - 1);
+        self.check_slab(base, class);
+        let bit = Self::slot_bit(base, address, class);
         unsafe {
             let header = &mut *(base as *mut Slab);
+            assert!(header.live & bit != 0, "double free of slab slot");
+            header.live &= !bit;
+            header.quarantined |= bit;
+            ptr::write_bytes(address as *mut u8, 0xdd, CLASSES[class]);
+        }
+        if self.quarantine_len == QUARANTINE_SLOTS { self.release_quarantined(); }
+        let tail = (self.quarantine_head + self.quarantine_len) % QUARANTINE_SLOTS;
+        self.quarantine[tail] = address;
+        self.quarantine_len += 1;
+    }
+
+    fn release_quarantined(&mut self) {
+        if self.quarantine_len == 0 { return; }
+        let address = self.quarantine[self.quarantine_head];
+        self.quarantine[self.quarantine_head] = 0;
+        self.quarantine_head = (self.quarantine_head + 1) % QUARANTINE_SLOTS;
+        self.quarantine_len -= 1;
+        let base = address & !(PAGE - 1);
+        assert!(self.slab_address(base), "invalid quarantined slab");
+        let class = unsafe { (*(base as *const Slab)).class };
+        assert!(class < CLASSES.len(), "invalid quarantined class");
+        self.check_slab(base, class);
+        let bit = Self::slot_bit(base, address, class);
+        // SAFETY: the validated slot remains mapped until it leaves quarantine.
+        unsafe {
+            let header = &mut *(base as *mut Slab);
+            assert!(header.quarantined & bit != 0, "invalid quarantined slot");
+            assert!((0..CLASSES[class]).all(|i| (address as *const u8).add(i).read() == 0xdd),
+                "write to freed slab slot");
+            header.quarantined &= !bit;
             (address as *mut usize).write(header.free);
             header.free = address;
             header.used -= 1;
@@ -298,6 +383,12 @@ impl Heap {
     }
 }
 
+/// Release delayed slab slots at a process-session boundary.
+pub fn drain_quarantine() {
+    let mut heap = HEAP.lock();
+    while heap.quarantine_len != 0 { heap.release_quarantined(); }
+}
+
 fn class_for(layout: Layout) -> Option<usize> {
     let size = layout
         .size()
@@ -312,20 +403,29 @@ unsafe impl GlobalAlloc for KernelAllocator {
         let mut heap = HEAP.lock();
         let address = if let Some(class) = class_for(layout) {
             heap.small(class)
-        } else {
+        } else if let Some(slot) = heap.runs.iter().position(|run| run.address == 0) {
             let count = layout.size().max(1).div_ceil(PAGE);
             let align = (layout.align() / PAGE).max(1);
-            heap.pages(count, align, false)
-        };
+            let address = heap.pages(count, align, false);
+            if let Some(address) = address {
+                heap.runs[slot] = Run { address, size: layout.size(), align: layout.align() };
+            }
+            address
+        } else { None };
         address.unwrap_or(0) as *mut u8
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         let mut heap = HEAP.lock();
         let address = pointer as usize;
-        if class_for(layout).is_some() {
-            heap.free_small(address);
+        if let Some(class) = class_for(layout) {
+            heap.free_small(address, class);
         } else {
+            let slot = heap.runs.iter().position(|run| run.address == address)
+                .expect("invalid or double-freed page allocation");
+            let run = heap.runs[slot];
+            assert!(run.size == layout.size() && run.align == layout.align(), "allocation layout mismatch");
+            heap.runs[slot] = EMPTY_RUN;
             heap.release((address - BASE) / PAGE, layout.size().max(1).div_ceil(PAGE));
         }
     }
@@ -344,6 +444,10 @@ impl KernelStack {
     }
     pub fn top(&self) -> usize {
         self.base + self.pages * PAGE
+    }
+    #[cfg(feature = "test-kernel-stack")]
+    pub fn bottom(&self) -> usize {
+        self.base
     }
 }
 

@@ -140,6 +140,11 @@ fn configure(window: &mut Window, madt: &Madt) -> Option<Apic> {
     for register in [0x320, 0x350, 0x360] {
         write(local, register, MASKED);
     }
+    for (lint, route) in madt.local_nmi.iter().enumerate() {
+        if let Some(value) = route {
+            write(local, 0x350 + lint * 0x10, *value);
+        }
+    }
     for (minimum, register) in [(4, 0x340), (5, 0x330), (6, 0x2f0)] {
         if max_lvt >= minimum {
             write(local, register, MASKED);

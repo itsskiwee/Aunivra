@@ -169,6 +169,29 @@ pub fn poll_event() -> Result<Option<Event>, Error> {
     }
 }
 
+/// Whether a console read can return a key or an input error without waiting.
+#[cfg(target_arch = "x86_64")]
+pub fn console_ready() -> bool {
+    if !KEYBOARD_PRESENT.load(core::sync::atomic::Ordering::Relaxed) { return false; }
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        let flags: u64;
+        #[cfg(target_arch = "x86")]
+        let flags: u32;
+        #[cfg(target_arch = "x86_64")]
+        asm!("pushfq", "pop {}", "cli", out(reg) flags);
+        #[cfg(target_arch = "x86")]
+        asm!("pushfd", "pop {}", "cli", out(reg) flags);
+        let input = &*ptr::addr_of!(INPUT);
+        let ready = input.errors != 0 || (0..input.len).any(|i| {
+            matches!(input.events[(input.head + i) % CAPACITY], Some(Event::Key(key))
+                if key.pressed && (matches!(key.scan_code, 0x1c | 0x0e) || key.character.is_some()))
+        });
+        if flags & (1 << 9) != 0 { asm!("sti", options(nostack)); }
+        ready
+    }
+}
+
 fn status() -> u8 {
     // SAFETY: the driver owns these controller ports.
     unsafe { inb(STATUS) }

@@ -25,15 +25,20 @@ pub struct Madt {
     pub io_count: usize,
     pub routes: [Route; ISA_IRQS.len()],
     pub legacy_pic: bool,
+    pub local_nmi: [Option<u32>; 2],
 }
 
-pub fn discover(window: &mut Window, regions: &[MemoryRegion], rsdp: u64) -> Option<Madt> {
+pub fn discover(window: &mut Window, regions: &[MemoryRegion], rsdp: u64) -> Option<(Madt, Option<u64>)> {
     let mut reader = Reader { window, regions };
-    let madt = reader
-        .find_madt(rsdp)
+    let madt = reader.find_table(rsdp, *b"APIC")
         .and_then(|(base, size)| reader.madt(base, size));
+    #[cfg(target_arch = "x86_64")]
+    let hpet = reader.find_table(rsdp, *b"HPET")
+        .and_then(|(base, size)| reader.hpet(base, size));
+    #[cfg(target_arch = "x86")]
+    let hpet = None;
     reader.window.clear_firmware_page();
-    madt
+    Some((madt?, hpet))
 }
 
 struct Reader<'a> {
@@ -90,7 +95,7 @@ impl Reader<'_> {
         (sum == 0).then_some(())
     }
 
-    fn find_madt(&mut self, rsdp: u64) -> Option<(u64, u64)> {
+    fn find_table(&mut self, rsdp: u64, signature: [u8; 4]) -> Option<(u64, u64)> {
         // The BIOS search validates the legacy checksum before handing over
         // an RSDP in the ROM or EBDA, which may be absent from the memory map.
         let bios_area = (0x80000..=0x9ffdc).contains(&rsdp) || (0xe0000..=0xfffdc).contains(&rsdp);
@@ -109,12 +114,12 @@ impl Reader<'_> {
             if size == 36 || ((37..=4096).contains(&size) && self.firmware_range(rsdp, size)) {
                 self.checksum(rsdp, size)?;
                 let xsdt = qword(&extended[4..]);
-                if let Some(madt) = self.search_root(xsdt, *b"XSDT", 8) {
-                    return Some(madt);
+                if let Some(table) = self.search_root(xsdt, *b"XSDT", 8, signature) {
+                    return Some(table);
                 }
             }
         }
-        self.search_root(rsdt, *b"RSDT", 4)
+        self.search_root(rsdt, *b"RSDT", 4, signature)
     }
 
     fn table_size(&mut self, base: u64, signature: [u8; 4]) -> Option<u64> {
@@ -133,7 +138,7 @@ impl Reader<'_> {
         Some(size)
     }
 
-    fn search_root(&mut self, root: u64, signature: [u8; 4], stride: u64) -> Option<(u64, u64)> {
+    fn search_root(&mut self, root: u64, signature: [u8; 4], stride: u64, target: [u8; 4]) -> Option<(u64, u64)> {
         let size = self.table_size(root, signature)?;
         if !(size - SDT_HEADER).is_multiple_of(stride) {
             return None;
@@ -144,11 +149,24 @@ impl Reader<'_> {
             } else {
                 u64::from(dword(&self.bytes::<4>(root + offset)?))
             };
-            if let Some(size) = self.table_size(address, *b"APIC") {
+            if let Some(size) = self.table_size(address, target) {
                 return Some((address, size));
             }
         }
         None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn hpet(&mut self, base: u64, size: u64) -> Option<u64> {
+        if size < 56 {
+            return None;
+        }
+        // The HPET table contains an ACPI Generic Address Structure at 40.
+        let gas = self.bytes::<12>(base + 40)?;
+        let address = qword(&gas[4..]);
+        (gas[0] == 0 && (gas[1] == 0 || gas[1] == 64) && gas[2] == 0
+            && address != 0 && address & 7 == 0 && address & 0xfff <= 0xb00)
+            .then_some(address)
     }
 
     fn madt(&mut self, base: u64, size: u64) -> Option<Madt> {
@@ -165,6 +183,7 @@ impl Reader<'_> {
                 flags: 0,
             }),
             legacy_pic: dword(&header[4..]) & 1 != 0,
+            local_nmi: [None; 2],
         };
         let mut overrides = [false; ISA_IRQS.len()];
         let mut local_override = false;
@@ -223,7 +242,62 @@ impl Reader<'_> {
             }
             offset += length;
         }
+        madt.local_nmi = self.local_nmi(base, size)?;
         (madt.io_count != 0).then_some(madt)
+    }
+
+    /// Resolve local NMI inputs for the boot processor from MADT entries.
+    fn local_nmi(&mut self, base: u64, size: u64) -> Option<[Option<u32>; 2]> {
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::__cpuid;
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::__cpuid;
+        let apic_id = (__cpuid(1).ebx >> 24) as u8;
+        let mut uid = None;
+        let mut offset = 44;
+        while offset < size {
+            let [kind, length] = self.bytes::<2>(base + offset)?;
+            let length = u64::from(length);
+            if length < 2 || length > size - offset { return None; }
+            if kind == 0 && length >= 8 {
+                let fields = self.bytes::<6>(base + offset + 2)?;
+                if fields[1] == apic_id && dword(&fields[2..]) & 1 != 0 {
+                    uid = Some(u32::from(fields[0]));
+                }
+            } else if kind == 9 && length >= 16 {
+                let fields = self.bytes::<12>(base + offset + 4)?;
+                if dword(&fields) == u32::from(apic_id) && dword(&fields[4..]) & 1 != 0 {
+                    uid = Some(dword(&fields[8..]));
+                }
+            }
+            offset += length;
+        }
+        let mut routes = [None; 2];
+        offset = 44;
+        while offset < size {
+            let [kind, length] = self.bytes::<2>(base + offset)?;
+            let length = u64::from(length);
+            if length < 2 || length > size - offset { return None; }
+            let entry = if kind == 4 && length >= 6 {
+                let f = self.bytes::<4>(base + offset + 2)?;
+                Some((u32::from(f[0]), 0xff, u16::from_le_bytes([f[1], f[2]]), f[3]))
+            } else if kind == 10 && length >= 12 {
+                let f = self.bytes::<7>(base + offset + 2)?;
+                Some((dword(&f[2..]), u32::MAX, u16::from_le_bytes([f[0], f[1]]), f[6]))
+            } else { None };
+            if let Some((processor, all, flags, lint)) = entry {
+                if (processor == all || uid == Some(processor)) && lint < 2 {
+                    let polarity = flags & 3;
+                    let trigger = (flags >> 2) & 3;
+                    if flags >> 4 == 0 && polarity != 2 && trigger != 2 {
+                        routes[lint as usize] = Some(0x400 | (u32::from(polarity == 3) << 13)
+                            | (u32::from(trigger == 3) << 15));
+                    }
+                }
+            }
+            offset += length;
+        }
+        Some(routes)
     }
 }
 

@@ -3,6 +3,8 @@
 
 pub use aunivra_boot_protocol::{INPUT_EVENT_KEY, INPUT_KEY_PRESSED, InputEvent};
 use core::arch::asm;
+pub mod net_clients;
+pub mod process_info;
 
 pub const ABI_VERSION: u64 = 1;
 pub const ERROR: u64 = u64::MAX;
@@ -27,9 +29,31 @@ pub fn map(length: usize, writable: bool) -> Option<*mut u8> {
     (address != ERROR).then_some(address as *mut u8)
 }
 
+/// Commit one aligned 2 MiB private page. Allocation may fail on fragmented RAM.
+pub fn map_large(writable: bool) -> Option<*mut u8> {
+    let address = unsafe { syscall(73, u64::from(writable), 0, 0, 0).0 };
+    (address != ERROR).then_some(address as *mut u8)
+}
+
+/// Map a readable file version privately. Offset must be page aligned.
+/// Pages are populated on demand and the final partial page is zero-filled.
+pub fn map_file(fd: u64, offset: usize, length: usize) -> Option<*mut u8> {
+    let address = unsafe { syscall(78, fd, offset as u64, length as u64, 0).0 };
+    (address != ERROR).then_some(address as *mut u8)
+}
+
 /// Release a page-aligned anonymous reservation or part of one.
 pub fn unmap(address: *mut u8, length: usize) -> bool {
     unsafe { syscall(32, address as u64, length as u64, 0, 0).0 == 0 }
+}
+
+/// Change anonymous page access. Supported values are NONE, READ and READ|WRITE.
+/// The address must be page aligned. Executable anonymous pages are prohibited.
+pub const PROT_NONE: u64 = 0;
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub fn protect(address: *mut u8, length: usize, access: u64) -> bool {
+    unsafe { syscall(76, address as u64, length as u64, access, 0).0 == 0 }
 }
 
 #[repr(C)]
@@ -109,6 +133,48 @@ pub fn sleep(ticks: u64) {
     }
 }
 
+/// Monotonic nanoseconds since the kernel clock was initialized.
+pub fn monotonic_ns() -> u64 {
+    unsafe { syscall(69, 0, 0, 0, 0).0 }
+}
+
+/// Clock resolution in nanoseconds. The PIT fallback has 10 ms resolution.
+pub fn clock_resolution_ns() -> u64 {
+    unsafe { syscall(70, 0, 0, 0, 0).0 }
+}
+
+/// Unix time in nanoseconds, or None if the firmware clock was unavailable.
+/// The PC firmware clock is assumed to be set to UTC.
+pub fn unix_ns() -> Option<u64> {
+    let value = unsafe { syscall(75, 0, 0, 0, 0).0 };
+    (value != ERROR).then_some(value)
+}
+
+/// Creation, modification, access and metadata-change times in Unix nanoseconds.
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct FileTimes {
+    pub created: u64,
+    pub modified: u64,
+    pub accessed: u64,
+    pub changed: u64,
+}
+
+pub fn file_times(path: &[u8]) -> Option<FileTimes> {
+    let mut times = FileTimes::default();
+    let result = unsafe {
+        syscall(
+            74,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            &mut times as *mut _ as u64,
+            0,
+        )
+        .0
+    };
+    (result == 0).then_some(times)
+}
+
 /// The entry point must finish with `thread_exit`.
 pub unsafe fn thread_create(entry: extern "C" fn(u64) -> !, argument: u64) -> u64 {
     unsafe { syscall(13, entry as usize as u64, argument, 0, 0).0 }
@@ -186,6 +252,32 @@ pub fn close(fd: u64) -> bool {
 }
 pub fn duplicate(fd: u64, target: Option<u64>) -> u64 {
     unsafe { syscall(38, fd, target.unwrap_or(ERROR), 0, 0).0 }
+}
+
+pub const POLL_READ: u16 = 1;
+pub const POLL_WRITE: u16 = 2;
+pub const POLL_ERROR: u16 = 4;
+pub const POLL_HANGUP: u16 = 8;
+pub const POLL_INVALID: u16 = 16;
+
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+pub struct PollFd {
+    pub fd: u64,
+    pub events: u16,
+    pub revents: u16,
+    reserved: u32,
+}
+
+impl PollFd {
+    pub fn new(fd: u64, events: u16) -> Self {
+        Self { fd, events, revents: 0, reserved: 0 }
+    }
+}
+
+/// Check up to 64 descriptors without blocking. Returns the number with events.
+pub fn poll(descriptors: &mut [PollFd]) -> u64 {
+    unsafe { syscall(77, descriptors.as_mut_ptr() as u64, descriptors.len() as u64, 0, 0).0 }
 }
 
 pub const READ: u64 = 1;
@@ -325,6 +417,23 @@ pub fn set_user_id(uid: u64) -> bool {
     unsafe { syscall(49, uid, 0, 0, 0).0 == 0 }
 }
 
+pub fn group_id() -> u64 {
+    unsafe { syscall(79, 0, 0, 0, 0).0 }
+}
+
+pub fn set_group_id(gid: u64) -> bool {
+    unsafe { syscall(80, gid, 0, 0, 0).0 == 0 }
+}
+
+pub fn file_group(path: &[u8]) -> Option<u64> {
+    let value = unsafe { syscall(82, path.as_ptr() as u64, path.len() as u64, 0, 0).0 };
+    (value != ERROR).then_some(value)
+}
+
+pub fn set_file_group(path: &[u8], gid: u64) -> bool {
+    unsafe { syscall(83, path.as_ptr() as u64, path.len() as u64, gid, 0).0 == 0 }
+}
+
 /// Commit the mounted persistent data volume.
 pub fn sync() -> bool {
     unsafe { syscall(50, 0, 0, 0, 0).0 == 0 }
@@ -382,12 +491,47 @@ pub fn memory_pressure_statistics() -> Option<MemoryPressureStatistics> {
 pub const LOOPBACK: u32 = 0x7f00_0001;
 pub const UDP_MAX_PAYLOAD: usize = 1024;
 
+/// Configure the first network interface using host-order IPv4 values.
+pub fn configure_network(address: u32, mask: u32, gateway: u32) -> bool {
+    let config = [address, mask, gateway];
+    unsafe { syscall(66, config.as_ptr() as u64, 0, 0, 0).0 == 0 }
+}
+
+pub fn network_mac() -> Option<[u8; 6]> {
+    let mut mac = [0; 6];
+    (unsafe { syscall(67, mac.as_mut_ptr() as u64, 0, 0, 0).0 } == 0).then_some(mac)
+}
+
+/// Return the socket state, with 4 indicating an established TCP connection.
+pub fn socket_state(fd: u64) -> Option<u64> {
+    let state = unsafe { syscall(68, fd, 0, 0, 0).0 };
+    (state != ERROR).then_some(state)
+}
+
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub address: u32,
     pub port: u16,
     pub reserved: u16,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub struct NetworkStatistics {
+    pub rx_packets: u64,
+    pub rx_bytes: u64,
+    pub rx_dropped: u64,
+    pub tx_packets: u64,
+    pub tx_bytes: u64,
+    pub tx_dropped: u64,
+}
+
+/// Cumulative counters for the Ethernet interface, or None without a device.
+pub fn network_statistics() -> Option<NetworkStatistics> {
+    let mut stats = NetworkStatistics::default();
+    let result = unsafe { syscall(87, &mut stats as *mut _ as u64, 0, 0, 0).0 };
+    (result == 0).then_some(stats)
 }
 
 /// Create a nonblocking IPv4 datagram socket.
@@ -448,10 +592,52 @@ pub fn shutdown_tcp(fd: u64) -> bool {
 pub const FEATURE_RDRAND: u64 = 1;
 pub const FEATURE_SMEP: u64 = 2;
 pub const FEATURE_SMAP: u64 = 4;
+pub const FEATURE_UMIP: u64 = 8;
+pub const FEATURE_NX: u64 = 16;
+pub const FEATURE_WRITE_PROTECT: u64 = 32;
+/// Hardware availability only. The random syscall currently uses RDRAND.
+pub const FEATURE_RDSEED: u64 = 64;
 pub fn security_features() -> u64 {
     unsafe { syscall(59, 0, 0, 0, 0).0 }
 }
 /// Fill at most 256 bytes using the CPU random source.
 pub fn random_bytes(output: &mut [u8]) -> bool {
     unsafe { syscall(58, output.as_mut_ptr() as u64, output.len() as u64, 0, 0).0 == 0 }
+}
+
+/// Root-only security event history. A zero result means no record is available.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SecurityEvent {
+    pub sequence: u64,
+    pub tick: u64,
+    pub kind: u64,
+    pub pid: u64,
+    pub detail: u64,
+    pub suppressed: u64,
+}
+
+pub fn security_event(sequence: u64) -> Result<Option<SecurityEvent>, ()> {
+    let mut event = SecurityEvent::default();
+    let result = unsafe { syscall(81, sequence, &mut event as *mut _ as u64, 0, 0).0 };
+    if result == ERROR { Err(()) } else if result == 0 { Ok(None) } else { Ok(Some(event)) }
+}
+
+pub const CAP_IDENTITY: u64 = 1;
+pub const CAP_NETWORK: u64 = 2;
+pub const CAP_AUDIT: u64 = 4;
+pub const CAP_RESOURCES: u64 = 8;
+
+pub fn capabilities() -> u64 {
+    unsafe { syscall(86, 0, 0, 0, 0).0 }
+}
+
+/// Irreversibly remove capabilities from this process and its future children.
+pub fn restrict_capabilities(keep: u64) -> bool {
+    unsafe { syscall(85, keep, 0, 0, 0).0 == 0 }
+}
+
+/// Restrict the permitted syscall bitmap. Bit zero must remain set for exit.
+pub fn restrict_syscalls(low: u64, high: u64) -> bool {
+    unsafe { syscall(84, low, high, 0, 0).0 == 0 }
 }

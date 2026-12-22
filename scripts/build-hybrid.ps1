@@ -13,6 +13,9 @@ if ($LASTEXITCODE -ne 0) { throw 'UEFI build failed.' }
 cargo rustc --release -p aunivra-user-shell --target x86_64-unknown-none -- -C relocation-model=static -C link-arg=-Tcrates/user-shell/linker.ld
 if ($LASTEXITCODE -ne 0) { throw 'User shell build failed.' }
 
+cargo rustc --release -p aunivra-net-tools --target x86_64-unknown-none -- -C relocation-model=static -C link-arg=-Tcrates/user-shell/linker.ld
+if ($LASTEXITCODE -ne 0) { throw 'Network tools build failed.' }
+
 $image = Join-Path $repo 'build/aunivra-hybrid.img'
 if ($TestException) { $image = Join-Path $repo 'build/aunivra-hybrid-exception.img' }
 if ($TestExceptionError) { $image = Join-Path $repo 'build/aunivra-hybrid-exception-error.img' }
@@ -51,6 +54,7 @@ python scripts/pack-hybrid.py `
     --uefi-loader target/x86_64-unknown-uefi/release/aunivra-loader-uefi.efi `
     --kernel-elf target/x86_64-unknown-none/release/aunivra-kernel `
     --extra-file SHELL.ELF=target/x86_64-unknown-none/release/aunivra-user-shell `
+    --extra-file NET.ELF=target/x86_64-unknown-none/release/aunivra-net `
     @userPackArgs `
     --output $image
 if ($LASTEXITCODE -ne 0) { throw 'Hybrid disk image packing failed.' }
