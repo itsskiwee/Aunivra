@@ -5,6 +5,7 @@ import importlib.util
 import math
 import struct
 import sys
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,6 +15,16 @@ FAT_PARTITION_SECTORS = 28672  # 14 MiB; with the 1 MiB prefix, the image is 15 
 SECTORS_PER_CLUSTER = 4
 ROOT_ENTRIES = 512
 FAT_DATE = 0x5D71  # 2026-11-17
+DATA_SLOT_SECTORS = 2049
+
+
+def empty_data_header():
+    header = bytearray(SECTOR)
+    header[:8] = b"AUNIDSK1"
+    struct.pack_into("<I", header, 8, 1)
+    struct.pack_into("<QII", header, 16, 1, 0, 0)
+    struct.pack_into("<I", header, 32, zlib.crc32(header[:32]))
+    return header
 
 spec = importlib.util.spec_from_file_location(
     "pack_bios", Path(__file__).with_name("pack-bios.py")
@@ -193,6 +204,8 @@ def main():
     parser.add_argument("--extra-file", action="append", default=[], metavar="NAME=PATH",
                         help="add a short-name file inside the AUNIVRA directory")
     parser.add_argument("--omit-user", action="store_true")
+    parser.add_argument("--data-volume", action="store_true",
+                        help="append a formatted Aunivra persistent data partition")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
@@ -225,6 +238,9 @@ def main():
     bios.patch_unique(stage2, b"\x41\x59\x52\x45\x4e\x54\x32\x33", struct.pack("<Q", entry32), "32-bit kernel entry")
 
     total_sectors = BIOS_PARTITION_LBA + FAT_PARTITION_SECTORS
+    data_start = total_sectors
+    if args.data_volume:
+        total_sectors += 2 * DATA_SLOT_SECTORS
     image = bytearray(total_sectors * SECTOR)
     image[:SECTOR] = boot
     image[SECTOR:SECTOR + len(stage2)] = stage2
@@ -238,6 +254,14 @@ def main():
     partition_entry[5:8] = b"\xfe\xff\xff"
     struct.pack_into("<II", partition_entry, 8, BIOS_PARTITION_LBA, FAT_PARTITION_SECTORS)
     image[446:462] = partition_entry
+    if args.data_volume:
+        data_entry = bytearray(16)
+        data_entry[1:4] = b"\xfe\xff\xff"
+        data_entry[4] = 0xda
+        data_entry[5:8] = b"\xfe\xff\xff"
+        struct.pack_into("<II", data_entry, 8, data_start, 2 * DATA_SLOT_SECTORS)
+        image[462:478] = data_entry
+        image[data_start * SECTOR:(data_start + 1) * SECTOR] = empty_data_header()
 
     fat_files = {
         "EFI/BOOT/BOOTX64.EFI": args.uefi_loader.read_bytes(),

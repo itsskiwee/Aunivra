@@ -1,0 +1,8 @@
+[package]
+name = "aunivra-user-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aunivra-boot-protocol = { path = "../boot-protocol" }

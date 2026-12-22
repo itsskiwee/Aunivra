@@ -85,6 +85,32 @@ The earlier BIOS and UEFI implementations remain separate. They render terminal 
 
 The [x86-64 system goals](implementation/x86-64-system-goals.md) record the
 general-purpose capability target, hardware compatibility plan and implementation
-order. The low-memory i686 build remains a separate profile.
+order. The [phase status](implementation/phase-status.md) tracks the current
+implementation and verification gaps. The [x86-64 ABI reference](implementation/x86-64-abi.md)
+describes userspace support. The low-memory i686 build remains a separate profile.
+
+The x86-64 kernel supports preemptive processes and threads, demand paging,
+copy-on-write fork, a Rust SDK, a freestanding C library, a RAM filesystem and
+an optional persistent data volume. Loopback sockets support UDP, ICMP and a
+limited TCP state machine. The [x86-64 ABI reference](implementation/x86-64-abi.md)
+documents the interfaces and current limits.
+
+Run the x86-64 integration checks in PowerShell with
+
+```powershell
+python scripts/check-scheduler.py --stress
+python scripts/check-persistence.py
+python scripts/check-nvme.py
+python scripts/check-libc.py
+python scripts/check-reproducible.py
+```
+
+The checks build disposable QEMU images. The persistent-volume test verifies
+restart and recovery from a damaged slot. To include the optional data partition
+in another hybrid image, pass `--data-volume` to `scripts/pack-hybrid.py`.
+Changes under `/data` are committed by an explicit sync call.
+The NVMe test uses a disposable UEFI disk. The reproducibility check compares
+clean x86-64 kernel and UEFI loader builds. For timing comparisons, use
+`scripts/check-performance.py` with a locally recorded baseline.
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

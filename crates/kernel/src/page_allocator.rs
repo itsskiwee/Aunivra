@@ -30,6 +30,86 @@ pub struct PageAllocator {
     allocated_count: usize,
     reclaimable: [Range; MAX_RANGES],
     reclaimable_count: usize,
+    #[cfg(target_arch = "x86_64")]
+    bitmap: Option<Bitmap>,
+}
+
+#[cfg(target_arch = "x86_64")]
+struct Bitmap {
+    words: *mut u64,
+    pages: usize,
+    free: usize,
+    hint: usize,
+}
+
+/// Replace the bootstrap extent lists with a page bitmap once the kernel heap
+/// is available and all boot-only memory has been reclaimed. The bitmap is
+/// permanently owned by the physical allocator.
+#[cfg(target_arch = "x86_64")]
+pub fn enable_bitmap() -> Result<(), Error> {
+    use core::{alloc::Layout, ptr};
+    let allocator = ptr::addr_of_mut!(crate::PAGE_ALLOCATOR);
+    let pages = unsafe {
+        let a = &*allocator;
+        if a.bitmap.is_some() || a.reclaimable_count != 0 {
+            return Err(Error::InvalidPage);
+        }
+        a.managed[..a.managed_count]
+            .iter()
+            .try_fold(0usize, |n, r| {
+                n.checked_add(((r.end - r.start) / PAGE_SIZE) as usize)
+            })
+            .ok_or(Error::RangeCapacity)?
+    };
+    if pages == 0 {
+        return Err(Error::InvalidPage);
+    }
+    let words = pages.div_ceil(64);
+    let layout = Layout::array::<u64>(words).map_err(|_| Error::RangeCapacity)?;
+    // Do not borrow PAGE_ALLOCATOR across this allocation. The heap obtains
+    // its backing pages from the bootstrap allocator.
+    let storage = unsafe { alloc::alloc::alloc(layout) }.cast::<u64>();
+    if storage.is_null() {
+        return Err(Error::RangeCapacity);
+    }
+    unsafe {
+        ptr::write_bytes(storage, 0xff, words);
+        let a = &mut *allocator;
+        let mut bitmap = Bitmap {
+            words: storage,
+            pages,
+            free: 0,
+            hint: 0,
+        };
+        for range in &a.free[..a.free_count] {
+            let first = a.bitmap_index(range.start).ok_or(Error::InvalidPage)?;
+            let count = ((range.end - range.start) / PAGE_SIZE) as usize;
+            for index in first..first + count {
+                bitmap.mark(index, false);
+            }
+            bitmap.free += count;
+        }
+        a.bitmap = Some(bitmap);
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Bitmap {
+    fn allocated(&self, index: usize) -> bool {
+        unsafe { *self.words.add(index / 64) & (1 << (index % 64)) != 0 }
+    }
+    fn mark(&mut self, index: usize, allocated: bool) {
+        unsafe {
+            let word = &mut *self.words.add(index / 64);
+            let mask = 1 << (index % 64);
+            if allocated {
+                *word |= mask;
+            } else {
+                *word &= !mask;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,10 +129,16 @@ impl PageAllocator {
             allocated_count: 0,
             reclaimable: [Range { start: 0, end: 0 }; MAX_RANGES],
             reclaimable_count: 0,
+            #[cfg(target_arch = "x86_64")]
+            bitmap: None,
         }
     }
 
     pub fn initialize(&mut self, regions: &[MemoryRegion]) -> Result<(), Error> {
+        #[cfg(target_arch = "x86_64")]
+        if self.bitmap.is_some() {
+            return Err(Error::InvalidPage);
+        }
         self.free_count = 0;
         self.managed_count = 0;
         self.allocated_count = 0;
@@ -120,6 +206,10 @@ impl PageAllocator {
 
     /// Allocate a page whose exclusive end does not exceed `max_address`.
     pub fn allocate_page(&mut self, max_address: u64) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        if self.bitmap.is_some() {
+            return self.allocate_bitmap(max_address);
+        }
         let range = self.free[..self.free_count].first()?;
         let address = range.start;
         let next = address.checked_add(PAGE_SIZE)?;
@@ -141,6 +231,18 @@ impl PageAllocator {
     pub fn free_page(&mut self, address: u64) -> Result<(), Error> {
         if address & (PAGE_SIZE - 1) != 0 {
             return Err(Error::InvalidPage);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if self.bitmap.is_some() {
+            let index = self.bitmap_index(address).ok_or(Error::InvalidPage)?;
+            let bitmap = self.bitmap.as_mut().unwrap();
+            if !bitmap.allocated(index) {
+                return Err(Error::InvalidPage);
+            }
+            bitmap.mark(index, false);
+            bitmap.free += 1;
+            bitmap.hint = bitmap.hint.min(index);
+            return Ok(());
         }
         let Some(index) = self.allocated[..self.allocated_count]
             .iter()
@@ -178,6 +280,10 @@ impl PageAllocator {
     }
 
     pub fn free_bytes(&self) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(bitmap) = &self.bitmap {
+            return bitmap.free as u64 * PAGE_SIZE;
+        }
         self.free[..self.free_count]
             .iter()
             .map(|range| range.end - range.start)
@@ -185,6 +291,10 @@ impl PageAllocator {
     }
 
     pub fn allocated_bytes(&self) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(bitmap) = &self.bitmap {
+            return (bitmap.pages - bitmap.free) as u64 * PAGE_SIZE;
+        }
         self.allocated[..self.allocated_count]
             .iter()
             .map(|range| range.end - range.start)
@@ -203,6 +313,52 @@ impl PageAllocator {
             .iter()
             .map(|range| range.end - range.start)
             .sum()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn bitmap_index(&self, address: u64) -> Option<usize> {
+        let mut index = 0;
+        for range in &self.managed[..self.managed_count] {
+            if (range.start..range.end).contains(&address) {
+                return Some(index + ((address - range.start) / PAGE_SIZE) as usize);
+            }
+            index += ((range.end - range.start) / PAGE_SIZE) as usize;
+        }
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn bitmap_address(&self, mut index: usize) -> Option<u64> {
+        for range in &self.managed[..self.managed_count] {
+            let pages = ((range.end - range.start) / PAGE_SIZE) as usize;
+            if index < pages {
+                return Some(range.start + index as u64 * PAGE_SIZE);
+            }
+            index -= pages;
+        }
+        None
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn allocate_bitmap(&mut self, max_address: u64) -> Option<u64> {
+        let bitmap = self.bitmap.as_ref()?;
+        if bitmap.free == 0 {
+            return None;
+        }
+        let found = (bitmap.hint..bitmap.pages)
+            .chain(0..bitmap.hint)
+            .find(|&i| {
+                !bitmap.allocated(i)
+                    && self
+                        .bitmap_address(i)
+                        .is_some_and(|address| address + PAGE_SIZE <= max_address)
+            })?;
+        let address = self.bitmap_address(found)?;
+        let bitmap = self.bitmap.as_mut()?;
+        bitmap.mark(found, true);
+        bitmap.free -= 1;
+        bitmap.hint = (found + 1) % bitmap.pages;
+        Some(address)
     }
 
     fn push_managed(&mut self, range: Range) -> Result<(), Error> {

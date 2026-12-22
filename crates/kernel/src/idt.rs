@@ -113,7 +113,7 @@ pub fn install() {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            let mut syscall_gate = Gate::new(crate::user_process::syscall_interrupt_address());
+            let mut syscall_gate = Gate::new(crate::process_context::syscall_entry());
             syscall_gate.flags = 0xee00; // Present DPL3 interrupt gate.
             (*table)[SYSCALL_VECTOR] = syscall_gate;
         }
@@ -155,11 +155,6 @@ extern "C" fn kernel_exception(frame: *const usize) -> ! {
     };
     #[cfg(target_arch = "x86_64")]
     let ip = unsafe { frame.add(2).read() };
-
-    #[cfg(target_arch = "x86_64")]
-    if unsafe { frame.add(3).read() } & 3 == 3 {
-        crate::user_process::user_exception(vector as u8, error as u64, ip as u64);
-    }
 
     super::serial_write(if vector >= 32 && vector != 256 {
         "AUNIVRA: UNEXPECTED_IRQ vector=0x"
@@ -235,8 +230,13 @@ global_asm!(
     "mov ss, dx",
     "ret",
     "exception_common:",
+    "test byte ptr [rsp + 24], 3",
+    "jnz process_exception_trap",
     "mov rdi, rsp",
     "cld",
+    "pushfq",
+    "and qword ptr [rsp], -262145",
+    "popfq",
     "and rsp, -16",
     "call kernel_exception",
     ".macro irq_entry entry, handler",
@@ -254,6 +254,9 @@ global_asm!(
     "mov rbx, rsp",
     "and rsp, -16",
     "cld",
+    "pushfq",
+    "and qword ptr [rsp], -262145",
+    "popfq",
     "call \\handler",
     "mov rsp, rbx",
     "pop rbx",
@@ -272,7 +275,11 @@ global_asm!(
     "irq_entry mouse_interrupt, mouse_irq",
     "irq_entry pic_irq7_interrupt, pic_irq7",
     "irq_entry pic_irq15_interrupt, pic_irq15",
-    "irq_entry timer_interrupt, timer_irq",
+    "timer_interrupt:",
+    "test byte ptr [rsp + 8], 3",
+    "jnz process_timer_trap",
+    "jmp timer_kernel_interrupt",
+    "irq_entry timer_kernel_interrupt, timer_irq",
     ".pushsection .rodata",
     ".balign 8",
     "exception_entries:",

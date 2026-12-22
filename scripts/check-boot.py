@@ -18,7 +18,7 @@ FONT = (ROOT / "crates/kernel/src/font8x16.bin").read_bytes()
 
 class Machine:
     def __init__(self, mode, image, log, qemu, ovmf, *, debugger=False, serial=True,
-                 no_8042=False, no_acpi=False, memory_mb=None):
+                 no_8042=False, no_acpi=False, memory_mb=None, snapshot=True, nvme=False, virtio=False, cores=1):
         self.log = BUILD / f"{log}.log"
         self.log.unlink(missing_ok=True)
         address = self.free_address()
@@ -37,9 +37,21 @@ class Machine:
         )
         if no_acpi:
             firmware[1] += ",acpi=off"
+        if cores < 1:
+            raise ValueError("cores must be positive")
+        if nvme and virtio:
+            raise ValueError("select only one disk interface")
+        disk = (
+            ["-drive", f"if=none,id=aunivra_nvme,format=raw,file={image},snapshot={'on' if snapshot else 'off'}",
+             "-device", "nvme,drive=aunivra_nvme,serial=AUNIVRA_TEST"]
+            if nvme else
+            ["-drive", f"if=none,id=aunivra_virtio,format=raw,file={image},snapshot={'on' if snapshot else 'off'}",
+             "-device", "virtio-blk-pci,drive=aunivra_virtio,disable-modern=on,bootindex=1"]
+            if virtio else ["-drive", f"format=raw,file={image},snapshot={'on' if snapshot else 'off'}"]
+        )
         self.process = subprocess.Popen(
-            [qemu, "-accel", "tcg,tb-size=64", *firmware,
-             "-drive", f"format=raw,file={image},snapshot=on",
+            [qemu, "-accel", "tcg,tb-size=64", "-smp", str(cores), *firmware,
+             *disk,
              "-display", "none", "-no-reboot", "-serial", f"file:{self.log}" if serial else "none",
              "-qmp", f"tcp:{address[0]}:{address[1]},server=on,wait=off", *debug_args],
             cwd=BUILD,

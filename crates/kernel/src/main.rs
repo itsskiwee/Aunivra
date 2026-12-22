@@ -13,6 +13,8 @@ use core::{fmt::Write, panic::PanicInfo};
 
 mod acpi;
 mod boot_files;
+#[cfg(target_arch = "x86_64")]
+mod descriptors;
 mod emergency_stack;
 mod firmware_mapping;
 pub mod graphics;
@@ -29,6 +31,36 @@ mod storage;
 mod timer;
 #[cfg(target_arch = "x86_64")]
 mod user_process;
+#[cfg(target_arch = "x86_64")]
+extern crate alloc;
+#[cfg(target_arch = "x86_64")]
+mod heap;
+#[cfg(target_arch = "x86_64")]
+mod net;
+#[cfg(target_arch = "x86_64")]
+mod nvme;
+#[cfg(target_arch = "x86_64")]
+mod pci;
+#[cfg(target_arch = "x86_64")]
+mod persist;
+#[cfg(target_arch = "x86_64")]
+mod process;
+#[cfg(target_arch = "x86_64")]
+mod process_context;
+#[cfg(target_arch = "x86_64")]
+mod process_vm;
+#[cfg(target_arch = "x86_64")]
+mod security;
+#[cfg(target_arch = "x86_64")]
+mod startup;
+#[cfg(target_arch = "x86_64")]
+mod sync;
+#[cfg(target_arch = "x86_64")]
+mod vfs;
+#[cfg(target_arch = "x86_64")]
+mod virtio_blk;
+#[cfg(target_arch = "x86_64")]
+mod virtio_net;
 
 static mut PAGE_ALLOCATOR: page_allocator::PageAllocator = page_allocator::PageAllocator::new();
 
@@ -125,13 +157,11 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     #[cfg(target_arch = "x86_64")]
     let user_image = boot_files::load_init(info);
     #[cfg(target_arch = "x86_64")]
-    let user_ready = if let Some(user_image) = user_image {
+    if user_image.is_some() {
         serial_line("AUNIVRA: USER_FILE_LOADED");
-        user_process::prepare_init(user_image, root_physical)
     } else {
         serial_line("AUNIVRA: USER_FILE_UNAVAILABLE");
-        false
-    };
+    }
     let apic = if info.acpi_rsdp_physical != 0 {
         firmware_mapping::Window::install(root_physical).and_then(|mut window| {
             if let Some(madt) = acpi::discover(&mut window, regions, info.acpi_rsdp_physical) {
@@ -144,6 +174,16 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     } else {
         None
     };
+    #[cfg(target_arch = "x86_64")]
+    if heap::initialize(root_physical).is_err() {
+        panic!("kernel heap initialization failed");
+    }
+    #[cfg(target_arch = "x86_64")]
+    virtio_net::initialize(root_physical, allocator);
+    #[cfg(target_arch = "x86_64")]
+    security::initialize();
+    #[cfg(target_arch = "x86_64")]
+    serial_line("AUNIVRA: KERNEL_HEAP_READY");
     // The retained APIC page table is already counted in the kernel image.
     let active_tables = remove_identity_map(root_physical) - u64::from(apic.is_some()) * 4096;
     let reclaimed = match allocator.reclaim_boot_memory() {
@@ -179,6 +219,13 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
     serial_hex(allocator.free_bytes());
     serial_write("\n");
     serial_line("AUNIVRA: IDENTITY_MAP_REMOVED");
+    #[cfg(target_arch = "x86_64")]
+    {
+        if page_allocator::enable_bitmap().is_err() {
+            panic!("physical allocation bitmap initialization failed");
+        }
+        serial_line("AUNIVRA: PAGE_BITMAP_READY");
+    }
     if cfg!(feature = "test-double-fault") {
         // The first push faults below 0x1000, where the low mapping has been
         // removed. Delivering #PF then faults while stacking its frame.
@@ -257,11 +304,11 @@ extern "C" fn _start(boot_info: *const BootInfo) -> ! {
         serial_line("AUNIVRA: IDLE");
     }
     #[cfg(target_arch = "x86_64")]
-    if user_ready {
-        if !user_process::enter_init(root_physical) {
+    if let Some(image) = user_image {
+        if !process::run(image, root_physical) {
             serial_line("AUNIVRA: USER_PROCESS_FAILED");
         }
-        if user_process::take_interrupted() {
+        if process::take_interrupted() {
             graphics::print(format_args!("^C: process interrupted\n"));
         }
     }

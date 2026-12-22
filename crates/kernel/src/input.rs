@@ -153,9 +153,18 @@ pub fn poll_event() -> Result<Option<Event>, Error> {
         return Err(Error::NoDevice);
     }
     unsafe {
-        asm!("cli", options(nostack));
+        #[cfg(target_arch = "x86_64")]
+        let flags: u64;
+        #[cfg(target_arch = "x86")]
+        let flags: u32;
+        #[cfg(target_arch = "x86_64")]
+        asm!("pushfq", "pop {}", "cli", out(reg) flags);
+        #[cfg(target_arch = "x86")]
+        asm!("pushfd", "pop {}", "cli", out(reg) flags);
         let result = (*ptr::addr_of_mut!(INPUT)).pop();
-        asm!("sti", options(nostack));
+        if flags & (1 << 9) != 0 {
+            asm!("sti", options(nostack));
+        }
         result
     }
 }
@@ -310,7 +319,7 @@ extern "C" fn keyboard_irq() {
     interrupt_controller::eoi(1);
     #[cfg(target_arch = "x86_64")]
     if _cancel {
-        crate::user_process::cancel_from_keyboard();
+        crate::process::cancel_from_keyboard();
     }
 }
 

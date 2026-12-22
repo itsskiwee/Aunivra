@@ -327,18 +327,15 @@ impl Shell {
             boot_files::cached_init().ok_or(boot_files::Error::NotFound)
         };
         match image {
-            Ok(image) if crate::user_process::prepare_init(image, kernel_root) => {
-                if crate::user_process::enter_init(kernel_root) {
-                    if crate::user_process::take_interrupted() {
-                        graphics::print(format_args!("^C: process interrupted\n"));
-                    } else {
-                        graphics::print(format_args!("[program exited]\n"));
-                    }
+            Ok(image) => {
+                if !crate::process::run(image, kernel_root) {
+                    graphics::print(format_args!("run: invalid or unsupported ELF\n"));
+                } else if crate::process::take_interrupted() {
+                    graphics::print(format_args!("^C: process interrupted\n"));
                 } else {
-                    graphics::print(format_args!("run: program failed\n"));
+                    graphics::print(format_args!("[program exited]\n"));
                 }
             }
-            Ok(_) => graphics::print(format_args!("run: invalid or unsupported ELF\n")),
             Err(error) => print_fs_error("run", error),
         }
     }

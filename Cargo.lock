@@ -28,6 +28,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "aunivra-scheduler-test"
+version = "0.1.0"
+dependencies = [
+ "aunivra-user-sdk",
+]
+
+[[package]]
 name = "aunivra-tiny-abi"
 version = "0.1.0"
 
@@ -41,6 +48,13 @@ dependencies = [
 [[package]]
 name = "aunivra-tiny-loader"
 version = "0.1.0"
+
+[[package]]
+name = "aunivra-user-sdk"
+version = "0.1.0"
+dependencies = [
+ "aunivra-boot-protocol",
+]
 
 [[package]]
 name = "aunivra-user-shell"

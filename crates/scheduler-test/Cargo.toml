@@ -1,0 +1,40 @@
+[package]
+name = "aunivra-scheduler-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aunivra-user-sdk = { path = "../user-sdk" }
+
+[[bin]]
+name = "scheduler-test"
+path = "src/main.rs"
+
+[[bin]]
+name = "scheduler-peer"
+path = "src/peer.rs"
+
+[[bin]]
+name = "scheduler-arguments"
+path = "src/arguments.rs"
+
+[[bin]]
+name = "scheduler-stress"
+path = "src/stress.rs"
+
+[[bin]]
+name = "scheduler-pressure"
+path = "src/pressure.rs"
+
+[[bin]]
+name = "scheduler-fault"
+path = "src/fault.rs"
+
+[[bin]]
+name = "scheduler-persist"
+path = "src/persist.rs"
+
+[[bin]]
+name = "scheduler-endurance"
+path = "src/endurance.rs"

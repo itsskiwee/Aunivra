@@ -46,7 +46,7 @@ pub fn initialize() {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn timer_irq() {
+pub(crate) extern "C" fn timer_irq() {
     // SAFETY: IRQ gates clear IF and the boot CPU is the sole tick writer.
     unsafe {
         TICKS = TICKS.wrapping_add(1);

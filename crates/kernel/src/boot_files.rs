@@ -15,6 +15,8 @@ const MAX_FILE_CLUSTERS: usize = MAX_FILE_BYTES / SECTOR;
 static mut INIT_FILE: [u8; MAX_FILE_BYTES] = [0; MAX_FILE_BYTES];
 #[cfg(target_arch = "x86_64")]
 static mut INIT_FILE_LENGTH: usize = 0;
+#[cfg(target_arch = "x86_64")]
+static mut PROGRAM_FILE: [u8; MAX_FILE_BYTES] = [0; MAX_FILE_BYTES];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -458,15 +460,19 @@ pub fn load_init(info: &BootInfo) -> Option<&'static [u8]> {
         }
         return Some(&image[..info.user_image_size as usize]);
     }
-    load_program(b"/AUNIVRA/INIT.ELF").ok()
+    let volume = Volume::open().ok()?;
+    let length = volume.read_file(b"/AUNIVRA/INIT.ELF", image).ok()?;
+    unsafe {
+        INIT_FILE_LENGTH = length;
+    }
+    Some(&image[..length])
 }
 
 #[cfg(target_arch = "x86_64")]
 pub fn load_program(path: &[u8]) -> Result<&'static [u8], Error> {
-    let image = unsafe { &mut *core::ptr::addr_of_mut!(INIT_FILE) };
+    let image = unsafe { &mut *core::ptr::addr_of_mut!(PROGRAM_FILE) };
     let volume = Volume::open()?;
     let length = volume.read_file(path, image)?;
-    unsafe { INIT_FILE_LENGTH = length };
     Ok(&image[..length])
 }
 

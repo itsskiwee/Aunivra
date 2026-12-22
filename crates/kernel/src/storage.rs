@@ -1,5 +1,7 @@
-//! Read-only disk sector access, using AHCI DMA when a controller is present.
+//! Synchronous disk sector access using AHCI DMA or legacy ATA PIO.
 
+#[cfg(target_arch = "x86_64")]
+use aunivra_x86_io::outw;
 use aunivra_x86_io::{inb, inw, outb};
 
 const SECTOR: usize = 512;
@@ -17,6 +19,44 @@ const ATA_READY: u8 = 0x40;
 const ATA_ERROR: u8 = 0x01;
 const ATA_DRQ: u8 = 0x08;
 const POLL_LIMIT: usize = 1_000_000;
+
+// A bounded read-through cache for the single synchronous block device.
+// Writes invalidate their sector and flushes invalidate the entire cache so
+// persistence verification always reads back from the device.
+#[cfg(target_arch = "x86_64")]
+const CACHE_SLOTS: usize = 64;
+#[cfg(target_arch = "x86_64")]
+struct CacheEntry {
+    lba: u64,
+    valid: bool,
+    data: [u8; SECTOR],
+}
+#[cfg(target_arch = "x86_64")]
+struct BlockCache {
+    entries: [CacheEntry; CACHE_SLOTS],
+    next: usize,
+    hits: u64,
+    misses: u64,
+}
+#[cfg(target_arch = "x86_64")]
+static CACHE: crate::sync::SpinLock<BlockCache> = crate::sync::SpinLock::new(BlockCache {
+    entries: [const {
+        CacheEntry {
+            lba: 0,
+            valid: false,
+            data: [0; SECTOR],
+        }
+    }; CACHE_SLOTS],
+    next: 0,
+    hits: 0,
+    misses: 0,
+});
+
+#[cfg(target_arch = "x86_64")]
+pub fn cache_statistics() -> [u64; 3] {
+    let cache = CACHE.lock();
+    [cache.hits, cache.misses, CACHE_SLOTS as u64]
+}
 
 pub fn initialize(
     root_physical: u64,
@@ -36,6 +76,28 @@ pub fn initialize(
             }
             crate::serial_line("AUNIVRA: STORAGE_AHCI_INIT_FAILED");
         }
+        if let Some(device) =
+            crate::pci::devices().find(|d| d.class == 1 && d.subclass == 8 && d.interface == 2)
+        {
+            if let Some(controller) =
+                crate::nvme::Controller::initialize(root_physical, allocator, device.address)
+            {
+                unsafe { NVME = Some(controller) };
+                crate::serial_line("AUNIVRA: STORAGE_NVME_READY");
+                return true;
+            }
+            crate::serial_line("AUNIVRA: STORAGE_NVME_INIT_FAILED");
+        }
+        if let Some(device) = crate::pci::devices().find(|d| d.vendor == 0x1af4 && d.device == 0x1001) {
+            if let Some(controller) =
+                crate::virtio_blk::Controller::initialize(root_physical, allocator, device.address)
+            {
+                unsafe { VIRTIO_BLK = Some(controller) };
+                crate::serial_line("AUNIVRA: STORAGE_VIRTIO_BLK_READY");
+                return true;
+            }
+            crate::serial_line("AUNIVRA: STORAGE_VIRTIO_BLK_INIT_FAILED");
+        }
     }
     crate::serial_line("AUNIVRA: STORAGE_ATA_PIO");
     false
@@ -43,13 +105,137 @@ pub fn initialize(
 
 pub fn read_sector(lba: u64, output: &mut [u8; SECTOR]) -> Result<(), ()> {
     #[cfg(target_arch = "x86_64")]
+    {
+        let mut cache = CACHE.lock();
+        if let Some(entry) = cache
+            .entries
+            .iter()
+            .find(|entry| entry.valid && entry.lba == lba)
+        {
+            *output = entry.data;
+            cache.hits = cache.hits.saturating_add(1);
+            return Ok(());
+        }
+        cache.misses = cache.misses.saturating_add(1);
+        read_sector_uncached(lba, output)?;
+        let slot = cache.next;
+        cache.entries[slot] = CacheEntry {
+            lba,
+            valid: true,
+            data: *output,
+        };
+        cache.next = (slot + 1) % CACHE_SLOTS;
+        return Ok(());
+    }
+    #[cfg(target_arch = "x86")]
+    read_sector_uncached(lba, output)
+}
+
+fn read_sector_uncached(lba: u64, output: &mut [u8; SECTOR]) -> Result<(), ()> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(VIRTIO_BLK)).as_mut() } {
+        return controller.transfer(lba, 2, output);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(NVME)).as_mut() } {
+        return controller.transfer(lba, 2, output);
+    }
+    #[cfg(target_arch = "x86_64")]
     if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(AHCI)).as_mut() } {
-        return controller.read_sector(lba, output);
+        return controller.transfer(lba, 0x25, output);
     }
     read_ata_sector(lba, output)
 }
 
+/// Only the data-volume driver may issue writes to its validated partition.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn write_sector(lba: u64, input: &[u8; SECTOR]) -> Result<(), ()> {
+    let mut cache = CACHE.lock();
+    for entry in &mut cache.entries {
+        if entry.valid && entry.lba == lba {
+            entry.valid = false;
+        }
+    }
+    write_sector_uncached(lba, input)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn write_sector_uncached(lba: u64, input: &[u8; SECTOR]) -> Result<(), ()> {
+    if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(VIRTIO_BLK)).as_mut() } {
+        let mut buffer = *input;
+        return controller.transfer(lba, 1, &mut buffer);
+    }
+    if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(NVME)).as_mut() } {
+        let mut buffer = *input;
+        return controller.transfer(lba, 1, &mut buffer);
+    }
+    if lba >= 1 << 28 {
+        return Err(());
+    }
+    if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(AHCI)).as_mut() } {
+        let mut buffer = *input;
+        return controller.transfer(lba, 0x35, &mut buffer);
+    }
+    unsafe {
+        if !wait_ata(|s| s & ATA_BUSY == 0)? {
+            return Err(());
+        }
+        outb(ATA_DRIVE, 0xe0 | ((lba >> 24) as u8 & 15));
+        outb(ATA_SECTOR_COUNT, 1);
+        outb(ATA_LBA0, lba as u8);
+        outb(ATA_LBA1, (lba >> 8) as u8);
+        outb(ATA_LBA2, (lba >> 16) as u8);
+        outb(ATA_COMMAND, 0x30);
+        if !wait_ata(|s| s & ATA_BUSY == 0 && s & ATA_DRQ != 0)? {
+            return Err(());
+        }
+        for word in input.chunks_exact(2) {
+            outw(ATA_DATA, u16::from_le_bytes([word[0], word[1]]));
+        }
+        if !wait_ata(|s| s & (ATA_BUSY | ATA_DRQ) == 0 && s & ATA_READY != 0)? {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn flush() -> Result<(), ()> {
+    let mut cache = CACHE.lock();
+    for entry in &mut cache.entries {
+        entry.valid = false;
+    }
+    if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(VIRTIO_BLK)).as_mut() } {
+        return controller.transfer(0, 0, &mut [0; SECTOR]);
+    }
+    if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(NVME)).as_mut() } {
+        return controller.transfer(0, 0, &mut [0; SECTOR]);
+    }
+    if let Some(controller) = unsafe { (*core::ptr::addr_of_mut!(AHCI)).as_mut() } {
+        return controller.transfer(0, 0xea, &mut [0; SECTOR]);
+    }
+    unsafe {
+        if !wait_ata(|s| s & ATA_BUSY == 0)? {
+            return Err(());
+        }
+        outb(ATA_DRIVE, 0xe0);
+        outb(ATA_COMMAND, 0xe7);
+        if !wait_ata(|s| s & ATA_BUSY == 0 && s & ATA_READY != 0)? {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 pub fn owned_bytes() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(controller) = unsafe { (*core::ptr::addr_of!(VIRTIO_BLK)).as_ref() } {
+        return controller.owned_bytes();
+    }
+    #[cfg(target_arch = "x86_64")]
+    if unsafe { (*core::ptr::addr_of!(NVME)).is_some() } {
+        return 5 * 4096;
+    }
     #[cfg(target_arch = "x86_64")]
     if unsafe { (*core::ptr::addr_of!(AHCI)).is_some() } {
         return 4 * 4096;
@@ -141,6 +327,10 @@ const DMA_ADDRESS_LIMIT: u64 = 1 << 32;
 
 #[cfg(target_arch = "x86_64")]
 static mut AHCI: Option<Ahci> = None;
+#[cfg(target_arch = "x86_64")]
+static mut NVME: Option<crate::nvme::Controller> = None;
+#[cfg(target_arch = "x86_64")]
+static mut VIRTIO_BLK: Option<crate::virtio_blk::Controller> = None;
 
 #[cfg(target_arch = "x86_64")]
 struct Ahci {
@@ -159,10 +349,9 @@ impl Ahci {
     fn initialize(
         root: u64,
         allocator: &mut crate::page_allocator::PageAllocator,
-        pci_address: (u8, u8, u8),
+        pci_address: crate::pci::Address,
     ) -> Option<Self> {
-        let (bus, device, function) = pci_address;
-        let bar = pci_read(bus, device, function, 0x24);
+        let bar = crate::pci::read(pci_address, 0x24);
         if bar & 1 != 0 || (bar >> 1) & 3 != 0 {
             crate::serial_line("AUNIVRA: STORAGE_AHCI_BAR_UNSUPPORTED");
             return None;
@@ -172,8 +361,8 @@ impl Ahci {
             crate::serial_line("AUNIVRA: STORAGE_AHCI_BAR_ZERO");
             return None;
         }
-        let command = pci_read(bus, device, function, 0x04);
-        pci_write(bus, device, function, 0x04, command | 0x0000_0006);
+        let command = crate::pci::read(pci_address, 0x04) as u16;
+        crate::pci::command(pci_address, command | 0x0006);
 
         let mut addresses = [0; 4];
         for index in 0..addresses.len() {
@@ -271,7 +460,7 @@ impl Ahci {
         None
     }
 
-    fn read_sector(&mut self, lba: u64, output: &mut [u8; SECTOR]) -> Result<(), ()> {
+    fn transfer(&mut self, lba: u64, command: u8, buffer: &mut [u8; SECTOR]) -> Result<(), ()> {
         if lba >= (1 << 28) {
             return Err(());
         }
@@ -294,17 +483,29 @@ impl Ahci {
         unsafe {
             core::ptr::write_bytes(command_list, 0, 32);
             core::ptr::write_bytes(command_table, 0, 144);
-            core::ptr::write_bytes(data_buffer, 0, SECTOR);
+            if command == 0x35 {
+                for (i, &byte) in buffer.iter().enumerate() {
+                    core::ptr::write_volatile(data_buffer.add(i), byte);
+                }
+            } else {
+                core::ptr::write_bytes(data_buffer, 0, SECTOR);
+            }
             // One command header: a five-dword register FIS and one PRDT.
-            core::ptr::write_volatile(command_list.cast::<u16>(), 5);
-            core::ptr::write_volatile(command_list.add(2).cast::<u16>(), 1);
+            core::ptr::write_volatile(
+                command_list.cast::<u16>(),
+                if command == 0x35 { 5 | (1 << 6) } else { 5 },
+            );
+            core::ptr::write_volatile(
+                command_list.add(2).cast::<u16>(),
+                u16::from(command != 0xea),
+            );
             core::ptr::write_volatile(command_list.add(8).cast::<u32>(), self.command_table as u32);
             core::ptr::write_volatile(command_list.add(12).cast::<u32>(), 0);
 
             // H2D register FIS for READ DMA EXT (one 512-byte sector).
             core::ptr::write_volatile(command_table, 0x27);
             core::ptr::write_volatile(command_table.add(1), 0x80);
-            core::ptr::write_volatile(command_table.add(2), 0x25);
+            core::ptr::write_volatile(command_table.add(2), command);
             core::ptr::write_volatile(command_table.add(4), lba as u8);
             core::ptr::write_volatile(command_table.add(5), (lba >> 8) as u8);
             core::ptr::write_volatile(command_table.add(6), (lba >> 16) as u8);
@@ -343,8 +544,10 @@ impl Ahci {
         {
             return Err(());
         }
-        for (index, byte) in output.iter_mut().enumerate() {
-            *byte = unsafe { core::ptr::read_volatile(data_buffer.add(index)) };
+        if command == 0x25 {
+            for (index, byte) in buffer.iter_mut().enumerate() {
+                *byte = unsafe { core::ptr::read_volatile(data_buffer.add(index)) };
+            }
         }
         Ok(())
     }
@@ -398,57 +601,14 @@ fn map_dma(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn find_controller() -> Option<(u8, u8, u8)> {
-    for device in 0..32u8 {
-        for function in 0..8u8 {
-            let identity = pci_read(0, device, function, 0);
-            if identity as u16 == 0xffff {
-                continue;
-            }
-            let class = pci_read(0, device, function, 0x08);
-            if (class >> 24) == AHCI_CLASS_MASS_STORAGE
-                && ((class >> 16) & 0xff) == AHCI_SUBCLASS_SATA
-                && ((class >> 8) & 0xff) == AHCI_PROGIF
-            {
-                return Some((0, device, function));
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_arch = "x86_64")]
-fn pci_read(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
-    let address = 0x8000_0000
-        | (u32::from(bus) << 16)
-        | (u32::from(device) << 11)
-        | (u32::from(function) << 8)
-        | u32::from(offset & 0xfc);
-    // SAFETY: PCI configuration mechanism #1 is used synchronously at ring 0.
-    unsafe {
-        core::arch::asm!("out dx, eax", in("dx") 0x0cf8u16, in("eax") address,
-                         options(nomem, nostack, preserves_flags));
-        let value: u32;
-        core::arch::asm!("in eax, dx", in("dx") 0x0cfcu16, out("eax") value,
-                         options(nomem, nostack, preserves_flags));
-        value
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn pci_write(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
-    let address = 0x8000_0000
-        | (u32::from(bus) << 16)
-        | (u32::from(device) << 11)
-        | (u32::from(function) << 8)
-        | u32::from(offset & 0xfc);
-    // SAFETY: the discovered controller is owned by this synchronous driver.
-    unsafe {
-        core::arch::asm!("out dx, eax", in("dx") 0x0cf8u16, in("eax") address,
-                         options(nomem, nostack, preserves_flags));
-        core::arch::asm!("out dx, eax", in("dx") 0x0cfcu16, in("eax") value,
-                         options(nomem, nostack, preserves_flags));
-    }
+fn find_controller() -> Option<crate::pci::Address> {
+    crate::pci::devices()
+        .find(|d| {
+            d.class == AHCI_CLASS_MASS_STORAGE as u8
+                && d.subclass == AHCI_SUBCLASS_SATA as u8
+                && d.interface == AHCI_PROGIF as u8
+        })
+        .map(|d| d.address)
 }
 
 #[cfg(target_arch = "x86_64")]
